@@ -8,19 +8,26 @@ import android.os.SystemClock
 import android.util.Size
 import android.util.SizeF
 import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.core.AspectRatioStrategy
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
-import androidx.camera.core.ResolutionSelector
-import androidx.camera.core.ResolutionStrategy
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executors
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.atan
 
 private data class CameraOptics(
@@ -29,38 +36,65 @@ private data class CameraOptics(
     val focalLength: Float
 )
 
+private data class AnalyzedFrame(val requestAt: Long, val detections: List<Detection>)
+
+// CameraX may dispatch a final frame even after clearAnalyzer(). Use one serial
+// queue across sessions, so that a new model never opens before its predecessor
+// closes and late frames still reach their finally block. The thread expires idle.
+private val inferenceQueue = ThreadPoolExecutor(
+    0, 1, 15L, TimeUnit.SECONDS, LinkedBlockingQueue()
+) { runnable ->
+    Thread(runnable, "VisionGuide-inference").apply { priority = Thread.NORM_PRIORITY - 1 }
+}
+
+private const val MAX_SAMPLE_AGE_MS = 4_000L
+private const val FRAME_TIMEOUT_MS = 8_000L
+
+internal data class CameraAnalysisSettings(
+    val confidenceThreshold: Float,
+    val automaticAlerts: Boolean,
+    val stepEstimates: Boolean,
+    val autoDescribe: Boolean = false,
+    val manualRequestAt: Long? = null
+)
+
 class CameraRunner(context: Context) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var active = false
     @Volatile private var generation = 0
-    @Volatile private var currentDetections: List<Detection> = emptyList()
+    private val latestFrame = MutableStateFlow<AnalyzedFrame?>(null)
     private var provider: ProcessCameraProvider? = null
     private var analysisUseCase: ImageAnalysis? = null
-    private var analysisExecutor: ExecutorService? = null
+    private var previewUseCase: Preview? = null
+    private var watchdog: Runnable? = null
     private var worker: AnalysisWorker? = null
-    @Volatile private var previousWorkerClose = CompletableFuture.completedFuture(Unit)
 
-    fun start(
+    internal fun start(
         previewView: PreviewView,
         lifecycleOwner: LifecycleOwner,
-        sensitivity: () -> Float,
-        uncertaintyAlertsEnabled: () -> Boolean,
-        onCountChanged: (Int) -> Unit,
+        settings: () -> CameraAnalysisSettings,
         onStatus: (String) -> Unit,
-        onHazard: (String) -> Unit
+        onHazard: (String) -> Boolean,
+        onFrameAnalyzed: (Long, List<Detection>?) -> Unit
     ) {
         if (active) return
         active = true
         val sessionGeneration = ++generation
-        val closeBarrier = previousWorkerClose
-        currentDetections = emptyList()
+        latestFrame.value = null
+        fun fail(message: String) {
+            if (!isCurrent(sessionGeneration)) return
+            stop()
+            onStatus(message)
+        }
         onStatus("Starting camera…")
+        val startupTimeout = Runnable { fail("Camera could not start in time. Try again.") }
+        watchdog = startupTimeout
+        mainHandler.postDelayed(startupTimeout, 15_000L)
         val future = try {
             ProcessCameraProvider.getInstance(appContext)
         } catch (error: Exception) {
-            active = false
-            onStatus("Camera could not start: ${error.message ?: "check camera permission"}")
+            fail("Camera could not start: ${error.message ?: "check camera permission"}")
             return
         }
         try {
@@ -87,7 +121,8 @@ class CameraRunner(context: Context) {
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
-                    cameraProvider.unbindAll()
+                    previewUseCase = preview
+                    analysisUseCase = analysis
                     val camera = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
@@ -95,148 +130,168 @@ class CameraRunner(context: Context) {
                         analysis
                     )
                     val cameraOptics = getCameraOptics(camera.cameraInfo)
-                    val executor = Executors.newSingleThreadExecutor { runnable ->
-                        Thread(runnable, "VisionGuide-inference").apply { priority = Thread.NORM_PRIORITY - 1 }
-                    }
-                    val analysisWorker = AnalysisWorker(
-                        appContext,
-                        closeBarrier,
-                        canContinue = { isCurrent(sessionGeneration) }
-                    )
-                    analysisExecutor = executor
-                    analysisUseCase = analysis
+                    val analysisWorker = AnalysisWorker(appContext)
                     worker = analysisWorker
+                    val alerts = ImportantObjectAlerts()
+                    val lastFrameMs = AtomicLong()
                     var lastInferenceTime = 0L
-                    var lastReportedCount = -1
-                    var lastReportedInferenceError = 0L
-                    analysis.setAnalyzer(executor) { imageProxy ->
+                    var completedManualRequestAt: Long? = null
+                    var lastPrioritizedRequestAt: Long? = null
+                    var previouslyAlerting = false
+                    var consecutiveErrors = 0
+                    onStatus("Camera is on. Loading object recognition…")
+                    val analyzer = ImageAnalysis.Analyzer { imageProxy ->
+                        val analysisStartedAt = SystemClock.elapsedRealtimeNanos()
                         try {
-                            if (!isCurrent(sessionGeneration)) return@setAnalyzer
+                            if (!isCurrent(sessionGeneration)) return@Analyzer
                             val now = SystemClock.elapsedRealtime()
-                            if (now - lastInferenceTime < 400L) return@setAnalyzer
+                            lastFrameMs.set(now)
+                            val currentSettings = settings()
+                            if (previouslyAlerting && !currentSettings.automaticAlerts) {
+                                mainHandler.post { alerts.reset() }
+                            }
+                            previouslyAlerting = currentSettings.automaticAlerts
+                            val manualRequestAt = currentSettings.manualRequestAt?.takeUnless {
+                                it == completedManualRequestAt
+                            }
+                            if (manualRequestAt == null && !currentSettings.automaticAlerts && !currentSettings.autoDescribe) {
+                                return@Analyzer
+                            }
+                            val prioritizeManual = manualRequestAt != null && manualRequestAt != lastPrioritizedRequestAt
+                            if (!prioritizeManual && now - lastInferenceTime < 400L) return@Analyzer
+                            if (prioritizeManual) lastPrioritizedRequestAt = manualRequestAt
                             lastInferenceTime = now
-                            val mediaImage = imageProxy.image ?: return@setAnalyzer
                             val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-                            val crop = imageProxy.cropRect
-                            val uncroppedVerticalPixels = if (rotationDegrees == 90 || rotationDegrees == 270) {
-                                imageProxy.width
-                            } else {
-                                imageProxy.height
-                            }
-                            val croppedVerticalPixels = if (rotationDegrees == 90 || rotationDegrees == 270) {
-                                crop.width()
-                            } else {
-                                crop.height()
-                            }
-                            val cropHeightRatio = if (uncroppedVerticalPixels > 0) {
-                                croppedVerticalPixels.toFloat() / uncroppedVerticalPixels
-                            } else {
-                                1f
-                            }
-                            val verticalFieldOfView = getVerticalFieldOfViewDegrees(
-                                cameraOptics,
-                                rotationDegrees,
-                                cropHeightRatio
-                            )
+                            val verticalFieldOfView =
+                                if (currentSettings.stepEstimates && (manualRequestAt != null || currentSettings.automaticAlerts)) {
+                                    val crop = imageProxy.cropRect
+                                    val sideways = rotationDegrees == 90 || rotationDegrees == 270
+                                    val fullHeight = if (sideways) imageProxy.width else imageProxy.height
+                                    val croppedHeight = if (sideways) crop.width() else crop.height()
+                                    val cropRatio = if (fullHeight > 0) croppedHeight.toFloat() / fullHeight else 1f
+                                    getVerticalFieldOfViewDegrees(cameraOptics, rotationDegrees, cropRatio)
+                                } else {
+                                    null
+                                }
 
                             val result = analysisWorker.analyze(
-                                mediaImage,
+                                imageProxy,
                                 rotationDegrees,
                                 verticalFieldOfView,
-                                sensitivity(),
-                                uncertaintyAlertsEnabled(),
-                                onStatus = { status ->
-                                    mainHandler.post { if (isCurrent(sessionGeneration)) onStatus(status) }
-                                },
-                                onHazard = { message ->
-                                    mainHandler.post { if (isCurrent(sessionGeneration)) onHazard(message) }
-                                }
+                                currentSettings.confidenceThreshold
                             )
-
-                            if (result != null && isCurrent(sessionGeneration)) {
-                                currentDetections = result
-                                if (result.size != lastReportedCount) {
-                                    lastReportedCount = result.size
-                                    mainHandler.post {
-                                        if (isCurrent(sessionGeneration)) onCountChanged(result.size)
-                                    }
+                            val recovered = consecutiveErrors > 0
+                            consecutiveErrors = 0
+                            completedManualRequestAt = manualRequestAt ?: completedManualRequestAt
+                            mainHandler.post {
+                                if (!isCurrent(sessionGeneration)) return@post
+                                val current = settings()
+                                val deliveredAt = SystemClock.elapsedRealtime()
+                                val fresh = deliveredAt - now <= MAX_SAMPLE_AGE_MS
+                                if (recovered) onStatus("Object recognition resumed.")
+                                if (fresh && manualRequestAt != null && manualRequestAt == current.manualRequestAt) {
+                                    latestFrame.value = AnalyzedFrame(manualRequestAt, result)
                                 }
-                            } else if (isCurrent(sessionGeneration)) {
-                                currentDetections = emptyList()
-                                if (lastReportedCount != 0) {
-                                    lastReportedCount = 0
-                                    mainHandler.post {
-                                        if (isCurrent(sessionGeneration)) onCountChanged(0)
-                                    }
+                                if (currentSettings.autoDescribe && current.autoDescribe) {
+                                    onFrameAnalyzed(analysisStartedAt, result.takeIf { fresh })
+                                }
+                                if (currentSettings.automaticAlerts && current.automaticAlerts &&
+                                    current.confidenceThreshold == currentSettings.confidenceThreshold &&
+                                    current.stepEstimates == currentSettings.stepEstimates
+                                ) {
+                                    alerts.onSample(result, current.confidenceThreshold, now, deliveredAt, onHazard)
+                                } else if (currentSettings.automaticAlerts) {
+                                    alerts.reset()
                                 }
                             }
                         } catch (error: Exception) {
-                            val now = SystemClock.elapsedRealtime()
-                            if (isCurrent(sessionGeneration) && now - lastReportedInferenceError >= 5_000L) {
-                                lastReportedInferenceError = now
-                                currentDetections = emptyList()
-                                if (lastReportedCount != 0) {
-                                    lastReportedCount = 0
-                                    mainHandler.post {
-                                        if (isCurrent(sessionGeneration)) onCountChanged(0)
-                                    }
-                                }
-                                val message = "Recognition issue: ${error.message ?: "retrying"}"
-                                mainHandler.post {
-                                    if (isCurrent(sessionGeneration)) onStatus(message)
+                            val failures = ++consecutiveErrors
+                            mainHandler.post {
+                                if (!isCurrent(sessionGeneration)) return@post
+                                alerts.reset()
+                                onFrameAnalyzed(analysisStartedAt, null)
+                                if (failures >= 3) {
+                                    fail("Recognition could not continue. Restart the camera.")
+                                } else if (failures == 1) {
+                                    onStatus("Recognition issue. Retrying…")
                                 }
                             }
                         } finally {
                             imageProxy.close()
                         }
                     }
-                    if (isCurrent(sessionGeneration)) onStatus("Camera is on. Loading object recognition…")
+                    inferenceQueue.execute {
+                        if (!isCurrent(sessionGeneration)) return@execute
+                        try {
+                            analysisWorker.prepare()
+                        } catch (error: Exception) {
+                            mainHandler.post { fail("Model could not load: ${error.message ?: "check the app files"}") }
+                            return@execute
+                        } catch (error: LinkageError) {
+                            mainHandler.post { fail("Model could not load on this device.") }
+                            return@execute
+                        }
+                        // Attaching after prepare avoids queuing the first frame behind
+                        // model initialization and describing a view several seconds old.
+                        mainHandler.post {
+                            if (!isCurrent(sessionGeneration)) return@post
+                            mainHandler.removeCallbacks(startupTimeout)
+                            lastFrameMs.set(SystemClock.elapsedRealtime())
+                            val frameCheck = object : Runnable {
+                                override fun run() {
+                                    if (!isCurrent(sessionGeneration)) return
+                                    val elapsed = SystemClock.elapsedRealtime() - lastFrameMs.get()
+                                    if (elapsed >= FRAME_TIMEOUT_MS) {
+                                        fail("Camera could not provide live images. Close other camera apps and try again.")
+                                    } else {
+                                        mainHandler.postDelayed(this, FRAME_TIMEOUT_MS - elapsed)
+                                    }
+                                }
+                            }
+                            watchdog = frameCheck
+                            mainHandler.postDelayed(frameCheck, FRAME_TIMEOUT_MS)
+                            try {
+                                analysis.setAnalyzer(inferenceQueue, analyzer)
+                                onStatus("Object recognition is ready.")
+                            } catch (error: Exception) {
+                                fail("Camera could not start analysis. Try again.")
+                            }
+                        }
+                    }
                 } catch (error: Exception) {
-                    stop()
-                    onStatus("Camera could not start: ${error.message ?: "check camera permission"}")
+                    fail("Camera could not start: ${error.message ?: "check camera permission"}")
                 }
             }, ContextCompat.getMainExecutor(appContext))
         } catch (error: Exception) {
-            stop()
-            onStatus("Camera could not start: ${error.message ?: "check camera permission"}")
+            fail("Camera could not start: ${error.message ?: "check camera permission"}")
         }
     }
 
     fun stop() {
         active = false
         generation += 1
-        currentDetections = emptyList()
-        if (provider == null && analysisExecutor == null && worker == null) return
+        latestFrame.value = null
+        watchdog?.let { mainHandler.removeCallbacks(it) }
+        watchdog = null
         runCatching { analysisUseCase?.clearAnalyzer() }
+        val useCases = listOfNotNull(previewUseCase, analysisUseCase)
+        if (useCases.isNotEmpty()) runCatching { provider?.unbind(*useCases.toTypedArray()) }
+        previewUseCase = null
         analysisUseCase = null
-        runCatching { provider?.unbindAll() }
         provider = null
-        val executor = analysisExecutor
-        val oldWorker = worker
-        analysisExecutor = null
+        worker?.let { oldWorker -> inferenceQueue.execute { runCatching { oldWorker.close() } } }
         worker = null
-        val closeBarrier = CompletableFuture<Unit>()
-        previousWorkerClose = closeBarrier
-        val releaseWorker = Runnable {
-            runCatching { oldWorker?.close() }
-            closeBarrier.complete(Unit)
-        }
-        if (executor != null) {
-            try {
-                executor.execute(releaseWorker)
-            } catch (_: Exception) {
-                releaseWorker.run()
-            }
-            executor.shutdown()
-        } else {
-            releaseWorker.run()
-        }
     }
 
     private fun isCurrent(sessionGeneration: Int): Boolean =
         active && generation == sessionGeneration
 
-    fun describeCurrentView(): String = SceneDescription.make(currentDetections)
+    suspend fun awaitNextDetections(requestedAt: Long): List<Detection>? {
+        val frame = withTimeoutOrNull(MAX_SAMPLE_AGE_MS) {
+            latestFrame.filterNotNull().first { it.requestAt == requestedAt }
+        }
+        return frame?.detections
+    }
 
     private fun getVerticalFieldOfViewDegrees(
         optics: CameraOptics?,
@@ -254,6 +309,7 @@ class CameraRunner(context: Context) {
             .takeIf { it in 20f..100f }
     }
 
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun getCameraOptics(cameraInfo: androidx.camera.core.CameraInfo): CameraOptics? {
         return runCatching {
             val camera2 = Camera2CameraInfo.from(cameraInfo)
@@ -269,84 +325,60 @@ class CameraRunner(context: Context) {
     }
 }
 
-private class AnalysisWorker(
-    context: Context,
-    private val previousWorkerClose: CompletableFuture<Unit>,
-    private val canContinue: () -> Boolean
-) : AutoCloseable {
-    private val appContext = context.applicationContext
+private class AnalysisWorker(private val context: Context) : AutoCloseable {
     private var detector: OnnxDetector? = null
-    private var loadingFailed = false
-    private var consecutiveInferenceErrors = 0
-    private var lastInferenceErrorReport = 0L
+
+    fun prepare() {
+        detector = OnnxDetector(context)
+    }
+
+    fun analyze(
+        image: ImageProxy,
+        rotationDegrees: Int,
+        verticalFieldOfViewDegrees: Float?,
+        sensitivity: Float
+    ): List<Detection> = checkNotNull(detector).detect(
+        image, rotationDegrees, verticalFieldOfViewDegrees, sensitivity
+    )
+
+    override fun close() {
+        detector?.close()
+        detector = null
+    }
+}
+
+// Accessed only from the main thread. A declined announcement (e.g. active
+// manual speech) remains eligible on the next confirmed frame.
+internal class ImportantObjectAlerts {
     private val recentHazards = HashMap<String, Int>()
     private val announcedHazards = HashSet<String>()
     private val hazardLastSeen = HashMap<String, Long>()
-    private var lastHazardAnnouncement = 0L
+    private var lastHazardAnnouncement: Long? = null
+    private var lastSample: Long? = null
 
-    fun analyze(
-        image: android.media.Image,
-        rotationDegrees: Int,
-        verticalFieldOfViewDegrees: Float?,
-        sensitivity: Float,
-        uncertaintyAlertsEnabled: Boolean,
-        onStatus: (String) -> Unit,
-        onHazard: (String) -> Unit
-    ): List<Detection>? {
-        if (!canContinue()) return null
-        if (loadingFailed) return null
-        if (detector == null) {
-            onStatus("Loading object recognition…")
-            try {
-                previousWorkerClose.join()
-                if (!canContinue()) return null
-                detector = OnnxDetector(appContext)
-                onStatus("Object recognition is ready.")
-            } catch (error: Exception) {
-                loadingFailed = true
-                onStatus("Model could not load: ${error.message ?: "check the app files"}")
-                return null
-            }
-        }
-        val detections = try {
-            val recovered = consecutiveInferenceErrors > 0
-            detector!!.detect(image, rotationDegrees, verticalFieldOfViewDegrees, sensitivity)
-                .also {
-                    consecutiveInferenceErrors = 0
-                    if (recovered) onStatus("Object recognition resumed.")
-                }
-        } catch (error: Exception) {
-            consecutiveInferenceErrors += 1
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastInferenceErrorReport >= 5_000L) {
-                lastInferenceErrorReport = now
-                onStatus("Recognition issue: ${error.message ?: "retrying"}")
-            }
-            if (consecutiveInferenceErrors >= 3) {
-                loadingFailed = true
-                runCatching { detector?.close() }
-                detector = null
-                onStatus("Recognition could not continue: ${error.message ?: "restart the camera"}")
-            }
-            return null
-        }
-        announceImportantObjects(detections, sensitivity, uncertaintyAlertsEnabled, onHazard)
-        return detections
+    fun reset() {
+        recentHazards.clear()
+        announcedHazards.clear()
+        hazardLastSeen.clear()
+        lastSample = null
+        lastHazardAnnouncement = null
     }
 
-    private fun announceImportantObjects(
+    fun onSample(
         detections: List<Detection>,
         sensitivity: Float,
-        alertsEnabled: Boolean,
-        onHazard: (String) -> Unit
+        sampledAt: Long,
+        now: Long,
+        onHazard: (String) -> Boolean
     ) {
-        if (!alertsEnabled) {
+        if (now - sampledAt !in 0L..MAX_SAMPLE_AGE_MS) {
             recentHazards.clear()
-            announcedHazards.clear()
-            hazardLastSeen.clear()
             return
         }
-        val now = SystemClock.elapsedRealtime()
+        if (lastSample?.let { sampledAt - it !in 1L..2_000L } == true) {
+            recentHazards.clear()
+        }
+        lastSample = sampledAt
         val expired = hazardLastSeen.filterValues { now - it >= 5_000L }.keys
         expired.forEach { key ->
             hazardLastSeen.remove(key)
@@ -359,18 +391,18 @@ private class AnalysisWorker(
         }
         val seen = HashSet<String>()
         urgent.forEach { detection ->
-            val key = "${detection.label}|${detection.zone}"
+            val key = detection.groupKey
             seen += key
             hazardLastSeen[key] = now
         }
         seen.forEach { key ->
-            recentHazards[key] = (recentHazards[key] ?: 0) + 1
+            recentHazards[key] = minOf(3, (recentHazards[key] ?: 0) + 1)
         }
         recentHazards.keys.retainAll(seen)
-        if (now - lastHazardAnnouncement < 2_500L) return
+        if (lastHazardAnnouncement?.let { now - it < 2_500L } == true) return
 
         val candidate = urgent.firstOrNull { detection ->
-            val key = "${detection.label}|${detection.zone}"
+            val key = detection.groupKey
             (recentHazards[key] ?: 0) >= 3 && key !in announcedHazards
         } ?: return
         val objectName = when (candidate.label) {
@@ -382,17 +414,13 @@ private class AnalysisWorker(
                 "$article ${candidate.label}"
             }
         }
-        val distance = candidate.steps?.let { ", roughly ${it.first} to ${it.last} steps away" }.orEmpty()
+        val distance = candidate.steps?.takeIf { urgent.count { it.groupKey == candidate.groupKey } == 1 }?.let { ", roughly ${it.first} to ${it.last} steps away" }.orEmpty()
         val verb = if (candidate.label == "stairs") "have appeared" else "has appeared"
         val message = "$objectName $verb ${SceneDescription.location(candidate)}$distance."
-        val key = "${candidate.label}|${candidate.zone}"
-        announcedHazards += key
-        lastHazardAnnouncement = now
-        onHazard(message)
-    }
-
-    override fun close() {
-        detector?.close()
-        detector = null
+        val key = candidate.groupKey
+        if (onHazard(message)) {
+            announcedHazards += key
+            lastHazardAnnouncement = now
+        }
     }
 }

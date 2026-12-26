@@ -1,5 +1,5 @@
+import CoreGraphics
 import Foundation
-import Vision
 
 struct ObjectDetection: Identifiable, Equatable {
     let label: String
@@ -46,25 +46,20 @@ struct ObjectDetection: Identifiable, Equatable {
     }
 
     var priorityScore: Double {
-        let urgentVehicles: Set<String> = ["car", "truck", "bus", "motorcycle"]
-        let urgentObstacles: Set<String> = [
-            "stairs", "staircase", "pothole", "curb", "kerb",
-            "construction barrier", "barrier", "traffic cone", "bollard",
-            "pole", "manhole",
-        ]
-
         var score: Double
-        if urgentVehicles.contains(label) {
+        switch label {
+        case "car", "truck", "bus", "motorcycle":
             score = 0
-        } else if urgentObstacles.contains(label) {
+        case "stairs", "staircase", "pothole", "curb", "kerb", "construction barrier", "barrier",
+             "traffic cone", "bollard", "pole", "manhole", "manhole cover":
             score = 1
-        } else if ["person", "pedestrian", "wheelchair", "bicycle", "scooter"].contains(label) {
+        case "person", "pedestrian", "wheelchair", "bicycle", "scooter":
             score = 2
-        } else if ["traffic light", "traffic sign", "crosswalk"].contains(label) {
+        case "traffic light", "traffic sign", "crosswalk":
             score = 3
-        } else if ["dog", "cat", "bird", "horse"].contains(label) {
+        case "dog", "cat", "bird", "horse":
             score = 5
-        } else {
+        default:
             score = 6
         }
 
@@ -77,6 +72,35 @@ struct ObjectDetection: Identifiable, Equatable {
         score -= min(Double(areaRatio), 0.20) * 1.5
         score -= Double(confidence) * 0.05
         return score
+    }
+}
+
+// Per-class suppression can leave two competing labels for one region.
+// Allow overlaps between unrelated classes (e.g. person and wheelchair).
+enum RecognitionFilter {
+    private static let alternatives: [String: Int] = Dictionary(uniqueKeysWithValues: [
+        ["cat", "dog"],
+        ["car", "bus", "truck"],
+        ["cup", "glass", "bowl"],
+        ["medicine bottle", "bottle"],
+        ["chair", "couch", "bench"],
+        ["bicycle", "motorcycle", "scooter"]
+    ].enumerated().flatMap { index, names in names.map { ($0, index) } })
+
+    static func resolve(_ detections: [ObjectDetection]) -> [ObjectDetection] {
+        guard detections.count > 1 else { return detections }
+        var kept: [ObjectDetection] = []
+        for item in detections.sorted(by: { $0.confidence > $1.confidence }) {
+            if let family = alternatives[item.label], kept.contains(where: { existing in
+                guard existing.label != item.label, alternatives[existing.label] == family else { return false }
+                let rect = existing.boundingBox.intersection(item.boundingBox)
+                guard !rect.isEmpty else { return false }
+                let intersection = rect.width * rect.height
+                return intersection >= 0.55 * (existing.areaRatio + item.areaRatio - intersection)
+            }) { continue }
+            kept.append(item)
+        }
+        return kept
     }
 }
 
@@ -114,12 +138,13 @@ enum DistanceEstimator {
         horizontalFieldOfViewDegrees: CGFloat?,
         confidence: Float
     ) -> ClosedRange<Int>? {
-        guard confidence >= 0.45,
+        guard (0.45...1).contains(confidence),
               let referenceHeight = referenceHeights[label],
               let horizontalFieldOfViewDegrees,
               (35...100).contains(horizontalFieldOfViewDegrees),
               frameHeightPixels > 0,
-              boundingBox.height > 0,
+              boundingBox.width > 0, boundingBox.height > 0,
+              boundingBox.minX > 0.01, boundingBox.maxX < 0.99,
               // A clipped object or a tiny box gives an especially unreliable estimate.
               boundingBox.minY > 0.01,
               boundingBox.maxY < 0.99
@@ -146,42 +171,62 @@ enum DistanceEstimator {
 }
 
 enum SceneDescription {
-    static func make(from detections: [ObjectDetection], limit: Int = 4) -> String {
-        guard !detections.isEmpty else {
+    private static let clearScore: Float = 0.40
+    // Limit speech by groups, not individual boxes. Two people in one zone
+    // should still sound like two people and never share one distance estimate.
+    static func dominantObjects(from detections: [ObjectDetection]) -> [ObjectDetection] {
+        let eligible = detections.filter { $0.confidence >= clearScore }
+        let groups = Dictionary(grouping: eligible, by: \.id)
+        let representatives = groups.values.compactMap { group in
+            group.min { $0.priorityScore < $1.priorityScore }
+        }
+        return representatives.sorted(by: comesFirst).prefix(3).flatMap { groups[$0.id] ?? [] }
+    }
+
+    private static func comesFirst(_ lhs: ObjectDetection, _ rhs: ObjectDetection) -> Bool {
+        if lhs.priorityScore == rhs.priorityScore { return lhs.id < rhs.id }
+        return lhs.priorityScore < rhs.priorityScore
+    }
+
+    static func make(from detections: [ObjectDetection], includeDistance: Bool = false) -> String {
+        guard let best = detections.max(by: { $0.confidence < $1.confidence }) else {
             return "I can't clearly identify any objects in the current view."
+        }
+        if best.confidence < clearScore {
+            return "Possibly \(name(for: best.label, count: 1)) \(positionPhrase(for: best.zone))."
         }
 
         var groups: [String: (detection: ObjectDetection, count: Int)] = [:]
-        for detection in detections {
+        for detection in detections where detection.confidence >= clearScore {
             let key = "\(detection.label)|\(detection.zone)"
             if let existing = groups[key] {
-                groups[key] = (existing.detection, existing.count + 1)
+                let best = detection.priorityScore < existing.detection.priorityScore ? detection : existing.detection
+                groups[key] = (best, existing.count + 1)
             } else {
                 groups[key] = (detection, 1)
             }
         }
 
-        let ordered = groups.values.sorted {
-            if $0.detection.priorityScore == $1.detection.priorityScore {
-                return $0.detection.label < $1.detection.label
-            }
-            return $0.detection.priorityScore < $1.detection.priorityScore
-        }
+        let ordered = groups.values.sorted { comesFirst($0.detection, $1.detection) }
 
-        let phrases = ordered.prefix(limit).map { group in
+        let phrases = ordered.prefix(4).map { group in
             let objectName = name(for: group.detection.label, count: group.count)
-            let distance = distancePhrase(for: group.detection.distanceSteps)
+            let distance = includeDistance && group.count == 1
+                ? distancePhrase(for: group.detection.distanceSteps)
+                : ""
             return "\(objectName) \(positionPhrase(for: group.detection.zone))\(distance)"
         }
 
         let list: String
         if phrases.count == 1 {
             list = phrases[0]
+        } else if phrases.count == 2 {
+            list = "\(phrases[0]) and \(phrases[1])"
         } else {
             list = phrases.dropLast().joined(separator: ", ") + ", and \(phrases[phrases.count - 1])"
         }
 
-        return "I can see \(list)."
+        return "\(list.prefix(1).uppercased())\(list.dropFirst())."
     }
 
     static func positionPhrase(for zone: String) -> String {
@@ -200,7 +245,7 @@ enum SceneDescription {
     private static func name(for label: String, count: Int) -> String {
         if count == 1 {
             if label == "person" { return "a person" }
-            if label == "stairs" { return "stairs" }
+            if label == "stairs" || label == "clothing" { return label }
             if label == "shoes" { return "a pair of shoes" }
             if label == "headphones" { return "a pair of headphones" }
             if label == "keys" { return "a set of keys" }
@@ -213,6 +258,11 @@ enum SceneDescription {
             "bus": "buses",
             "knife": "knives",
             "shelf": "shelves",
+            "bookshelf": "bookshelves",
+            "stairs": "staircases",
+            "shoes": "pairs of shoes",
+            "headphones": "pairs of headphones",
+            "keys": "sets of keys",
             "mouse": "mice",
             "computer mouse": "computer mice",
             "glass": "glasses",
@@ -222,7 +272,7 @@ enum SceneDescription {
         if let plural = irregularPlurals[label] {
             return "\(count) \(plural)"
         }
-        if ["shoes", "headphones", "keys", "stairs", "scissors"].contains(label) {
+        if label == "scissors" {
             return "\(count) \(label)"
         }
         if label == "clothing" {

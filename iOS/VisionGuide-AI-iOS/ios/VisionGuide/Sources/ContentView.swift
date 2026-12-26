@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 private enum VisionGuidePalette {
@@ -9,12 +10,25 @@ private enum VisionGuidePalette {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @AccessibilityFocusState(for: .voiceOver) private var cameraActionFocused: Bool
     @StateObject private var camera = CameraManager()
     @StateObject private var speech = SpeechController()
-    @State private var hasRequestedCamera = false
+    @State private var hasPlacedCameraFocus = false
+    @State private var firstDescriptionPending = false
+    @State private var autoStartDescriptionPending = false
     @State private var hasScheduledInstructions = false
     @State private var instructionTask: Task<Void, Never>?
     @State private var isSettingsExpanded = false
+    @State private var descriptionTask: Task<Void, Never>?
+    @State private var lastDescription: String?
+    @State private var automaticQuietUntil: TimeInterval = 0
+    @State private var showCameraSettings = false
+
+    private var cameraReady: Bool { camera.isCameraRunning && camera.modelAvailable }
+    private var controlsInScrollView: Bool { voiceOverEnabled || dynamicTypeSize.isAccessibilitySize }
 
     private var sensitivityBinding: Binding<Double> {
         Binding(
@@ -24,89 +38,162 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            header
-
-            centerCameraAction
-                .layoutPriority(1)
-
-            recognitionStatus
-            speechOutputStatus
-            quickActions
-            if let voiceSetupHint = speech.voiceSetupHint {
-                Text(voiceSetupHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHint("Instructions for downloading a higher-quality English voice")
+        ScrollView {
+            VStack(spacing: 12) {
+                header
+                centerCameraAction
+                if camera.isCameraRunning || camera.isStartingCamera {
+                    stopCameraButton
+                }
+                handsFreeButton
+                if showCameraSettings {
+                    Button("Open camera settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 48)
+                }
+                if let description = descriptionTask != nil ? "Waiting for a fresh camera frame…" : lastDescription {
+                    Text(description)
+                        .font(.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(VisionGuidePalette.surface, in: RoundedRectangle(cornerRadius: 16))
+                    if camera.isCameraRunning && descriptionTask == nil {
+                        Button {
+                            announce(description)
+                        } label: {
+                            Label("Repeat last description", systemImage: "repeat")
+                                .font(.headline)
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .foregroundStyle(.white)
+                                .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 18))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Reads the previous result without taking a new image.")
+                    }
+                }
+                recognitionStatus
+                speechOutputStatus
+                quickActions
+                if controlsInScrollView {
+                    volumeHotkeys
+                    voiceHotkeys
+                }
+                if let voiceSetupHint = speech.voiceSetupHint {
+                    Text(voiceSetupHint)
+                        .font(.caption)
+                        .foregroundStyle(VisionGuidePalette.text.opacity(0.82))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                settingsDisclosure
             }
-            settingsDisclosure
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
         .safeAreaInset(edge: .top, spacing: 0) {
-            volumeHotkeys
-                .padding(.horizontal, 10)
-                .padding(.top, 4)
+            if !controlsInScrollView {
+                volumeHotkeys
+                    .padding(.horizontal, 10)
+                    .padding(.top, 4)
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            voiceHotkeys
-                .padding(.horizontal, 10)
-                .padding(.bottom, 4)
+            if !controlsInScrollView {
+                voiceHotkeys
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+            }
         }
+        .preferredColorScheme(.light)
         .foregroundStyle(VisionGuidePalette.text)
         .background(VisionGuidePalette.background.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.magicTap, performCameraAction)
+        .task(id: voiceOverEnabled && scenePhase == .active) {
+            guard voiceOverEnabled, scenePhase == .active, !hasPlacedCameraFocus else { return }
+            cancelPendingInstructions()
+            speech.stop()
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            hasPlacedCameraFocus = true
+            cameraActionFocused = true
+        }
         .onAppear {
+            camera.onFailure = { message in
+                firstDescriptionPending = false
+                cancelDescription()
+                speech.stop()
+                lastDescription = message
+                if UIApplication.shared.applicationState == .active { announce(message) }
+            }
             camera.onEvent = { message in
-                speech.speak(message)
+                speakAutomatically(message)
+            }
+            camera.onHandsFreeDescription = { message in
+                guard !firstDescriptionPending, descriptionTask == nil, UIApplication.shared.applicationState == .active else {
+                    return false
+                }
+                guard ProcessInfo.processInfo.systemUptime >= automaticQuietUntil else { return false }
+                if UIAccessibility.isVoiceOverRunning || speech.isEnabled {
+                    // A missing voice must not hide the visible result.
+                    if !speakAutomatically(message) && speech.isBusy { return false }
+                }
+                lastDescription = message
+                return true
             }
             scheduleInstructions()
         }
-        .onChange(of: camera.isCameraRunning) { _, isRunning in
-            if isRunning {
-                if camera.modelAvailable {
-                    speech.speak("The camera and object recognition are ready. Tap the center to hear a description.", interrupt: true)
-                } else if camera.isModelLoading {
-                    speech.speak("The camera is on. Object recognition is loading.", interrupt: true)
-                } else {
-                    speech.speak("The camera is on, but object recognition is unavailable.", interrupt: true)
-                }
-            }
+        .onChange(of: cameraReady) { _, _ in
+            handleFirstDescription()
         }
-        .onChange(of: camera.modelAvailable) { _, isAvailable in
-            if isAvailable && camera.isCameraRunning {
-                speech.speak("Object recognition is ready.")
-            }
+        .onChange(of: camera.statusMessage) { _, _ in
+            handleFirstDescription()
         }
-        .onChange(of: camera.statusMessage) { _, message in
-            guard hasRequestedCamera else { return }
-            let isCameraProblem = message.contains("not allowed")
-                || message.contains("Allow camera access")
-                || message.contains("unavailable")
-                || message.contains("could not")
-            if isCameraProblem {
-                speech.speak(message, interrupt: true)
+        .onChange(of: voiceOverEnabled) { _, isEnabled in
+            if !isEnabled {
+                hasPlacedCameraFocus = false
+                scheduleInstructions()
             }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                if hasRequestedCamera {
-                    camera.start()
-                }
+                speech.refreshVoices()
+                showCameraSettings = AVCaptureDevice.authorizationStatus(for: .video) == .denied
                 scheduleInstructions()
+                handleFirstDescription()
             } else {
                 cancelPendingInstructions()
-                camera.stop()
+                cancelDescription()
+                speech.stop()
                 if phase == .background {
-                    speech.stop()
+                    stopCamera()
+                } else if camera.handsFreeEnabled && !camera.isStartingCamera {
+                    camera.setHandsFreeEnabled(false)
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification).receive(on: RunLoop.main)) { note in
+            if let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+               type == AVAudioSession.InterruptionType.began.rawValue {
+                speech.stop()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVSpeechSynthesizer.availableVoicesDidChangeNotification).receive(on: RunLoop.main)) { _ in
+            speech.refreshVoices()
+        }
         .onDisappear {
             cancelPendingInstructions()
-            camera.stop()
-            speech.stop()
+            stopCamera()
+            camera.onFailure = nil
+            camera.onEvent = nil
+            camera.onHandsFreeDescription = nil
         }
     }
 
@@ -117,8 +204,7 @@ struct ContentView: View {
                     .font(.title2.bold())
                 Text(camera.isStartingCamera ? "Starting camera…" : camera.statusMessage)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .foregroundStyle(VisionGuidePalette.text.opacity(0.82))
                     .accessibilityLabel("Camera status: \(camera.statusMessage)")
             }
             Spacer()
@@ -131,45 +217,32 @@ struct ContentView: View {
     }
 
     private var centerCameraAction: some View {
-        Button(action: performCenterAction) {
-            ZStack {
+        Button(action: performCameraAction) {
+            VStack(spacing: 16) {
+                if !camera.isCameraRunning {
+                    Image(systemName: camera.isStartingCamera ? "camera.aperture" : "camera.fill")
+                        .font(.system(size: 46))
+                        .accessibilityHidden(true)
+                }
+                Text(cameraActionTitle)
+                    .font(.title3.bold())
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(20)
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 270, alignment: camera.isCameraRunning ? .bottom : .center)
+            .background {
                 if camera.isCameraRunning {
                     CameraPreview(session: camera.session)
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.68)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
-
-                    VStack {
-                        Spacer()
-                        Label("Tap the center to describe this view", systemImage: "waveform")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 12)
-                    }
+                        .overlay(alignment: .bottom) {
+                            LinearGradient(colors: [.clear, .black.opacity(0.9)], startPoint: .top, endPoint: .bottom)
+                        }
+                        .accessibilityHidden(true)
                 } else {
                     VisionGuidePalette.charcoal
-
-                    VStack(spacing: 16) {
-                        Image(systemName: camera.isStartingCamera ? "camera.aperture" : "camera.fill")
-                            .font(.system(size: 46, weight: .regular))
-                        Text(camera.isStartingCamera ? "Starting the camera…" : "Tap the center to start the camera")
-                            .font(.title3.bold())
-                            .multilineTextAlignment(.center)
-                        Text("The camera starts only when you choose to turn it on.")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.78))
-                            .multilineTextAlignment(.center)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(28)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 270, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 24))
             .overlay {
                 RoundedRectangle(cornerRadius: 24)
@@ -178,11 +251,75 @@ struct ContentView: View {
             .contentShape(RoundedRectangle(cornerRadius: 24))
         }
         .buttonStyle(.plain)
-        .disabled(camera.isStartingCamera)
-        .accessibilityLabel(camera.isCameraRunning ? "Describe current camera view" : "Start camera")
+        .accessibilityLabel("Camera")
+        .accessibilityInputLabels([Text("Camera"), Text("Describe view"), Text("Start camera and describe")])
+        .accessibilityValue(cameraActionStatus)
         .accessibilityHint(camera.isCameraRunning
-            ? "Speaks a description of the important objects currently visible"
-            : "Turns on the iPhone back camera")
+            ? "Gets a new description. You can also double-tap with two fingers."
+            : "Starts the camera and reads the first description. You can also double-tap with two fingers.")
+        .accessibilityFocused($cameraActionFocused)
+        .accessibilitySortPriority(2)
+        .accessibilityAction(.magicTap, performCameraAction)
+    }
+
+    private var cameraActionTitle: String {
+        if camera.isStartingCamera || camera.isModelLoading { return "Starting camera…" }
+        if !camera.isCameraRunning { return "Start camera and describe" }
+        if descriptionTask != nil { return "Describing view…" }
+        return camera.isPaused ? "Resume and describe" : "Describe view"
+    }
+
+    private var cameraActionStatus: String {
+        if camera.isStartingCamera || camera.isModelLoading { return "Starting" }
+        if !camera.isCameraRunning { return "Off" }
+        if camera.isPaused { return "Paused" }
+        if !camera.modelAvailable { return "Recognition unavailable" }
+        if descriptionTask != nil { return "Describing" }
+        return "Ready to describe"
+    }
+
+    private var stopCameraButton: some View {
+        Button {
+            stopCamera()
+            if voiceOverEnabled {
+                cameraActionFocused = true
+            } else {
+                announce("Camera is off.")
+            }
+        } label: {
+            Label("Stop camera", systemImage: "video.slash")
+                .font(.headline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .foregroundStyle(.white)
+                .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(.plain)
+        .accessibilitySortPriority(1)
+    }
+
+    private var handsFreeButton: some View {
+        Button(action: toggleHandsFree) {
+            Label(
+                camera.handsFreeEnabled ? "Stop auto descriptions" : "Start auto descriptions",
+                systemImage: camera.handsFreeEnabled ? "speaker.slash" : "waveform"
+            )
+            .font(.headline.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .foregroundStyle(.white)
+            .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Automatic descriptions")
+        .accessibilityValue(camera.handsFreeEnabled ? "On" : "Off")
+        .accessibilityInputLabels([Text("Start auto descriptions"), Text("Stop auto descriptions")])
+        .accessibilityHint(camera.handsFreeEnabled
+            ? "Stops describing changes while leaving the camera on."
+            : "Starts the camera if needed and describes changes in view.")
+        .accessibilitySortPriority(0.5)
     }
 
     private var recognitionStatus: some View {
@@ -191,24 +328,22 @@ struct ContentView: View {
                 Text(camera.modelMessage)
                     .foregroundStyle(.orange)
                     .accessibilityLabel("Recognition model status: \(camera.modelMessage)")
-            } else if camera.isCameraRunning {
-                Text("Objects currently detected: \(camera.detectedObjectCount)")
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("\(camera.detectedObjectCount) objects currently detected")
-            } else {
-                Text("Tap the center when you are ready.")
-                    .foregroundStyle(.secondary)
             }
         }
         .font(.footnote)
         .multilineTextAlignment(.center)
-        .lineLimit(2)
     }
 
     private var quickActions: some View {
-        HStack(spacing: 10) {
+        let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             Button {
-                speech.speakInstructions()
+                cancelPendingInstructions()
+                if voiceOverEnabled {
+                    announce("Focus Camera and double-tap anywhere to describe the view. You can also double-tap with two fingers. Activate Automatic descriptions to hear changes without tapping again. Activate Stop Camera when you are done.")
+                } else {
+                    speech.speakInstructions()
+                }
             } label: {
                 Label("Repeat guide", systemImage: "speaker.wave.2")
                     .font(.headline.weight(.semibold))
@@ -217,10 +352,11 @@ struct ContentView: View {
                     .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 18))
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Repeats the spoken instructions for the corner controls and camera")
+            .accessibilityHint("Repeats the camera and voice instructions")
 
             Button {
-                speech.toggle()
+                cancelPendingInstructions()
+                speech.toggle(announce: !voiceOverEnabled)
             } label: {
                 Label(speech.isEnabled ? "Mute voice" : "Enable voice",
                       systemImage: speech.isEnabled ? "speaker.slash" : "speaker.wave.2")
@@ -230,7 +366,7 @@ struct ContentView: View {
                     .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 18))
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Turns spoken descriptions on or off")
+            .accessibilityHint("Turns the app voice on or off. VoiceOver can still read descriptions.")
         }
     }
 
@@ -243,8 +379,7 @@ struct ContentView: View {
             systemImage: hasAudioError ? "exclamationmark.triangle.fill" : "waveform"
         )
         .font(.footnote)
-        .foregroundStyle(hasAudioError ? .orange : .secondary)
-        .lineLimit(2)
+        .foregroundStyle(hasAudioError ? Color(red: 0.62, green: 0.21, blue: 0.03) : VisionGuidePalette.text.opacity(0.82))
         .multilineTextAlignment(.center)
         .accessibilityLabel("Speech output status: \(speech.audioStatus)")
     }
@@ -253,27 +388,40 @@ struct ContentView: View {
         DisclosureGroup("More settings", isExpanded: $isSettingsExpanded) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Sensitivity")
+                    Text("Detection threshold")
                     Spacer()
                     Text(String(format: "%.2f", camera.sensitivity))
                         .monospacedDigit()
                 }
                 Slider(value: sensitivityBinding, in: 0.20...0.50, step: 0.05)
                     .tint(VisionGuidePalette.charcoal)
-                    .accessibilityLabel("Detection sensitivity")
-                    .accessibilityHint("Higher sensitivity filters more uncertain detections")
+                    .accessibilityLabel("Detection threshold")
+                    .accessibilityHint("A higher threshold filters out more uncertain detections")
+
+                Text("Higher values filter out more uncertain detections.")
+                    .font(.caption)
+                    .foregroundStyle(VisionGuidePalette.text.opacity(0.82))
+
+                Toggle("Automatic object announcements", isOn: $camera.automaticAnnouncementsEnabled)
+                    .tint(VisionGuidePalette.charcoal)
 
                 Toggle("Rare uncertain-object alerts", isOn: $camera.uncertaintyAlertsEnabled)
                     .tint(VisionGuidePalette.charcoal)
                     .accessibilityHint("Only speaks after a possible object remains in view")
 
-                Text("Distance is a rough estimate based on typical object sizes. It may be inaccurate; use it as an additional cue.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Approximate distance in steps", isOn: $camera.distanceEstimatesEnabled)
+                    .tint(VisionGuidePalette.charcoal)
+                    .accessibilityHint("Estimates distance using typical object sizes and step length")
+                if camera.distanceEstimatesEnabled {
+                    Text("Step estimates use typical object sizes and a fixed step length.")
+                        .font(.caption)
+                        .foregroundStyle(VisionGuidePalette.text.opacity(0.82))
+                }
 
                 if camera.isCameraRunning {
                     Button {
+                        cancelDescription()
+                        speech.stop()
                         camera.togglePause()
                     } label: {
                         Label(camera.isPaused ? "Resume analysis" : "Pause analysis",
@@ -289,10 +437,16 @@ struct ContentView: View {
         .background(VisionGuidePalette.surface, in: RoundedRectangle(cornerRadius: 16))
     }
 
+    private var hotkeyLayout: AnyLayout {
+        dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+    }
+
     private var volumeHotkeys: some View {
-        HStack(spacing: 8) {
+        hotkeyLayout {
             Button {
-                speech.adjustVolume(by: 0.1)
+                cancelPendingInstructions()
+                speech.adjustVolume(by: 0.1, announce: !voiceOverEnabled)
+                if voiceOverEnabled { announce("Volume \(Int((speech.volume * 100).rounded())) percent.") }
             } label: {
                 hotkeyLabel("Volume +", symbol: "speaker.wave.3.fill")
             }
@@ -301,7 +455,7 @@ struct ContentView: View {
 
             Spacer(minLength: 2)
 
-            Text("VOLUME \(Int((speech.volume * 100).rounded()))%")
+            Text("\(Int((speech.volume * 100).rounded()))%")
                 .font(.footnote.bold())
                 .monospacedDigit()
                 .lineLimit(1)
@@ -311,7 +465,9 @@ struct ContentView: View {
             Spacer(minLength: 2)
 
             Button {
-                speech.adjustVolume(by: -0.1)
+                cancelPendingInstructions()
+                speech.adjustVolume(by: -0.1, announce: !voiceOverEnabled)
+                if voiceOverEnabled { announce("Volume \(Int((speech.volume * 100).rounded())) percent.") }
             } label: {
                 hotkeyLabel("Volume −", symbol: "speaker.wave.1.fill")
             }
@@ -324,8 +480,9 @@ struct ContentView: View {
     }
 
     private var voiceHotkeys: some View {
-        HStack(spacing: 8) {
+        hotkeyLayout {
             Button {
+                cancelPendingInstructions()
                 speech.selectFemaleVoice()
             } label: {
                 hotkeyLabel("Female", symbol: "person.crop.circle")
@@ -336,18 +493,19 @@ struct ContentView: View {
             Spacer(minLength: 2)
 
             VStack(spacing: 2) {
-                Text(speech.preferredSpeaker.displayName.uppercased())
+                Text(speech.voiceName)
                     .font(.caption.bold())
                 Text(speech.voiceQuality)
                     .font(.caption2)
             }
             .frame(minWidth: 74)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Preferred speaker: \(speech.preferredSpeaker.displayName), \(speech.voiceName)")
+            .accessibilityLabel("Current voice: \(speech.voiceName), \(speech.voiceQuality)")
 
             Spacer(minLength: 2)
 
             Button {
+                cancelPendingInstructions()
                 speech.selectMaleVoice()
             } label: {
                 hotkeyLabel("Male", symbol: "person.crop.circle")
@@ -363,25 +521,137 @@ struct ContentView: View {
     private func hotkeyLabel(_ title: String, symbol: String) -> some View {
         Label(title, systemImage: symbol)
             .font(.subheadline.bold())
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(minWidth: 88, minHeight: 58)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            .minimumScaleFactor(0.72)
+            .frame(minWidth: 64, maxWidth: .infinity, minHeight: 58)
             .foregroundStyle(.white)
             .padding(.horizontal, 8)
             .background(VisionGuidePalette.charcoal, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func performCenterAction() {
+    private func performCameraAction() {
+        guard scenePhase == .active, !camera.isStartingCamera, descriptionTask == nil else { return }
+        cancelPendingInstructions()
         if camera.isCameraRunning {
-            speech.speak(camera.describeCurrentView(), interrupt: true)
-        } else if !camera.isStartingCamera {
-            hasRequestedCamera = true
+            if camera.isPaused {
+                camera.togglePause()
+            }
+            if camera.isModelLoading {
+                firstDescriptionPending = true
+                return
+            }
+            describeView()
+        } else {
+            firstDescriptionPending = true
+            showCameraSettings = false
+            lastDescription = nil
+            automaticQuietUntil = 0
+            speech.stop()
             camera.start()
+            // Permission may already be denied and leave the same status on a second tap.
+            if !camera.isStartingCamera { handleFirstDescription() }
         }
     }
 
+    private func toggleHandsFree() {
+        guard scenePhase == .active else { return }
+        cancelPendingInstructions()
+        if camera.handsFreeEnabled {
+            camera.setHandsFreeEnabled(false)
+            if autoStartDescriptionPending {
+                firstDescriptionPending = false
+                cancelDescription()
+            }
+            announce("Automatic descriptions are off.")
+        } else {
+            if camera.isCameraRunning && !camera.isModelLoading && !camera.modelAvailable {
+                lastDescription = camera.modelMessage
+                announce(camera.modelMessage)
+                return
+            }
+            camera.setHandsFreeEnabled(true)
+            if camera.isCameraRunning && !camera.isPaused && camera.modelAvailable {
+                if descriptionTask == nil { announce("Automatic descriptions are on.") }
+            } else {
+                if !firstDescriptionPending && descriptionTask == nil {
+                    autoStartDescriptionPending = true
+                }
+                performCameraAction()
+            }
+        }
+    }
+
+    private func speakAutomatically(_ message: String) -> Bool {
+        guard !firstDescriptionPending, descriptionTask == nil,
+              ProcessInfo.processInfo.systemUptime >= automaticQuietUntil,
+              UIApplication.shared.applicationState == .active else {
+            return false
+        }
+        if UIAccessibility.isVoiceOverRunning {
+            var announcement = AttributedString(message)
+            announcement.accessibilitySpeechAnnouncementPriority = .low
+            AccessibilityNotification.Announcement(announcement).post()
+            automaticQuietUntil = ProcessInfo.processInfo.systemUptime + 5
+            return true
+        }
+        return speech.speak(message)
+    }
+
+    private func handleFirstDescription() {
+        guard firstDescriptionPending, scenePhase == .active else { return }
+        guard !camera.isStartingCamera, !camera.isModelLoading || cameraReady else { return }
+        firstDescriptionPending = false
+        if cameraReady {
+            describeView()
+        } else {
+            autoStartDescriptionPending = false
+            showCameraSettings = AVCaptureDevice.authorizationStatus(for: .video) == .denied
+            let message = camera.isCameraRunning ? camera.modelMessage : camera.statusMessage
+            lastDescription = message
+            announce(message)
+        }
+    }
+
+    private func describeView() {
+        lastDescription = nil
+        speech.stop()
+        descriptionTask = Task { @MainActor in
+            let description = await camera.describeCurrentView()
+            guard !Task.isCancelled else { return }
+            descriptionTask = nil
+            autoStartDescriptionPending = false
+            guard let description else { return }
+            lastDescription = description
+            announce(description)
+        }
+    }
+
+    private func announce(_ message: String) {
+        automaticQuietUntil = ProcessInfo.processInfo.systemUptime + 5
+        if voiceOverEnabled {
+            AccessibilityNotification.Announcement(message).post()
+        } else {
+            speech.speak(message, interrupt: true)
+        }
+    }
+
+    private func cancelDescription() {
+        descriptionTask?.cancel()
+        descriptionTask = nil
+        autoStartDescriptionPending = false
+        lastDescription = nil
+    }
+
+    private func stopCamera() {
+        firstDescriptionPending = false
+        cancelDescription()
+        camera.stop()
+        speech.stop()
+    }
+
     private func scheduleInstructions() {
-        guard !hasScheduledInstructions, scenePhase == .active else { return }
+        guard !voiceOverEnabled, !hasScheduledInstructions, scenePhase == .active,
+              !camera.isCameraRunning, !camera.isStartingCamera else { return }
         hasScheduledInstructions = true
         instructionTask = Task { @MainActor in
             do {
@@ -403,6 +673,5 @@ struct ContentView: View {
         guard instructionTask != nil else { return }
         instructionTask?.cancel()
         instructionTask = nil
-        hasScheduledInstructions = false
     }
 }

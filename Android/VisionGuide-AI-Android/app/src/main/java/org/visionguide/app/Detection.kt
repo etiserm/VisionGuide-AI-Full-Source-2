@@ -1,14 +1,28 @@
 package org.visionguide.app
 
-import android.graphics.RectF
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.tan
 
+// Coordinates are fractions of the upright frame, with the origin at top left.
+data class NormalizedBox(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    fun centerX() = (left + right) / 2f
+    fun width() = right - left
+    fun height() = bottom - top
+
+    fun overlap(other: NormalizedBox): Float {
+        val w = minOf(right, other.right) - maxOf(left, other.left)
+        val h = minOf(bottom, other.bottom) - maxOf(top, other.top)
+        if (w <= 0f || h <= 0f) return 0f
+        val intersection = w * h
+        return intersection / (width() * height() + other.width() * other.height() - intersection)
+    }
+}
+
 data class Detection(
     val label: String,
     val confidence: Float,
-    val box: RectF,
+    val box: NormalizedBox,
     val steps: IntRange?
 ) {
     val zone: String
@@ -17,6 +31,9 @@ data class Detection(
             box.centerX() > 2f / 3f -> "right"
             else -> "center"
         }
+
+    val groupKey: String
+        get() = "$label|$zone"
 
     val priority: Int
         get() = when (label) {
@@ -28,6 +45,33 @@ data class Detection(
             "dog", "cat", "bird", "horse" -> 5
             else -> 6
         }
+}
+
+// Model NMS runs per class. Only resolve known competing names for the
+// same region: a person and a wheelchair can legitimately overlap.
+internal object RecognitionFilter {
+    private val alternatives = listOf(
+        listOf("cat", "dog"),
+        listOf("car", "bus", "truck"),
+        listOf("cup", "glass", "bowl"),
+        listOf("medicine bottle", "bottle"),
+        listOf("chair", "couch", "bench"),
+        listOf("bicycle", "motorcycle", "scooter")
+    ).flatMapIndexed { index, labels -> labels.map { it to index } }.toMap()
+
+    fun resolve(detections: List<Detection>): List<Detection> {
+        if (detections.size < 2) return detections
+        val kept = ArrayList<Detection>(detections.size)
+        for (item in detections.sortedByDescending { it.confidence }) {
+            val family = alternatives[item.label]
+            if (family != null && kept.any {
+                    it.label != item.label && alternatives[it.label] == family &&
+                        it.box.overlap(item.box) >= 0.55f
+                }) continue
+            kept.add(item)
+        }
+        return kept
+    }
 }
 
 object DistanceEstimator {
@@ -60,15 +104,17 @@ object DistanceEstimator {
 
     fun estimateSteps(
         label: String,
-        box: RectF,
+        box: NormalizedBox,
         frameHeightPixels: Int,
         verticalFieldOfViewDegrees: Float?,
         confidence: Float
     ): IntRange? {
         val objectHeight = typicalHeightsMeters[label] ?: return null
         val fov = verticalFieldOfViewDegrees ?: return null
-        if (confidence < 0.45f || fov !in 35f..100f || frameHeightPixels <= 0) return null
-        if (box.height() < 24f / frameHeightPixels || box.top <= 0.01f || box.bottom >= 0.99f) {
+        if (confidence !in 0.45f..1f || fov !in 35f..100f || frameHeightPixels <= 0) return null
+        if (box.width() <= 0f || box.height() < 24f / frameHeightPixels ||
+            box.left <= 0.01f || box.right >= 0.99f || box.top <= 0.01f || box.bottom >= 0.99f
+        ) {
             return null
         }
 
@@ -84,25 +130,38 @@ object DistanceEstimator {
 }
 
 object SceneDescription {
-    fun make(detections: List<Detection>, maxObjects: Int = 4): String {
-        if (detections.isEmpty()) return "I can't clearly identify any objects in the current view."
+    private const val CLEAR_SCORE = 0.40f
+    private val byImportance = compareBy<Detection> { it.priority }
+        .thenByDescending { it.box.width() * it.box.height() }
+        .thenByDescending { it.confidence }
+        .thenBy { it.groupKey }
 
-        val grouped = detections
-            .groupBy { "${it.label}|${it.zone}" }
+    // Limit speech by groups. Keep every box in a selected group for counting.
+    fun dominantObjects(detections: List<Detection>): List<Detection> =
+        detections.filter { it.confidence >= CLEAR_SCORE }
+            .sortedWith(byImportance)
+            .groupBy { it.groupKey }
+            .values.take(3).flatten()
+
+    fun make(detections: List<Detection>, includeStepEstimates: Boolean, maxObjects: Int = 4): String {
+        if (detections.isEmpty() || maxObjects <= 0) return "I can't clearly identify any objects in the current view."
+
+        val clear = detections.filter { it.confidence >= CLEAR_SCORE }
+        if (clear.isEmpty()) {
+            val best = detections.maxBy { it.confidence }
+            return "Possibly ${objectName(best.label, 1)} ${location(best)}."
+        }
+        val grouped = clear
+            .groupBy { it.groupKey }
             .values
-            .map { it.first() to it.size }
-            .sortedWith(compareBy<Pair<Detection, Int>> { it.first.priority }
-                .thenByDescending { it.first.confidence })
+            .map { it.minWith(byImportance) to it.size }
+            .sortedWith { a, b -> byImportance.compare(a.first, b.first) }
             .take(maxObjects)
 
         val phrases = grouped.map { (detection, count) ->
             val name = objectName(detection.label, count)
-            val location = when (detection.zone) {
-                "left" -> "on the left"
-                "right" -> "on the right"
-                else -> "near the center"
-            }
-            val distance = detection.steps?.let {
+            val location = location(detection)
+            val distance = detection.steps?.takeIf { includeStepEstimates && count == 1 }?.let {
                 ", roughly ${it.first} to ${it.last} steps away"
             }.orEmpty()
             "$name $location$distance"
@@ -140,6 +199,7 @@ object SceneDescription {
             "headphones" -> "$count pairs of headphones"
             "keys" -> "$count sets of keys"
             "clothing" -> "clothing"
+            "bookshelf" -> "$count bookshelves"
             "knife" -> "$count knives"
             "computer mouse" -> "$count computer mice"
             else -> "$count ${pluralize(label)}"

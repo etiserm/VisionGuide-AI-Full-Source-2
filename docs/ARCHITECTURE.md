@@ -4,7 +4,7 @@
 
 **Mobile apps:** camera frame → platform image preprocessing → object detector (Core ML on iOS / ONNX Runtime on Android) → confidence and event filtering → short natural-language description → platform text-to-speech.
 
-The iOS and Android apps use separate native implementations and packaged model formats. They do not send camera frames to a project server. The iOS guide reports analysis up to four frames per second; the Android guide reports a 2.5 FPS cap. Actual throughput depends on hardware and conditions.
+The iOS and Android apps use separate native implementations and packaged model formats. They do not send camera frames to a project server. Both keep the preview active in manual mode and run the model when a description is requested. In automatic modes, iOS schedules analysis up to four times per second and Android up to 2.5 times per second. A manual request can take the next available frame. Actual throughput depends on hardware and conditions.
 
 **Python/macOS prototype:** camera or still image → Python/OpenCV and Ultralytics components → detections and experimental scene visualizations → speech utilities. The segmentation display is experimental and is not documented as a source of spoken navigation instructions.
 

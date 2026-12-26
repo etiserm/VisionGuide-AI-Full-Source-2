@@ -1,8 +1,6 @@
 
 from ultralytics import YOLOWorld
-from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
 from pathlib import Path
-from collections import Counter
 import asyncio
 import os
 import tempfile
@@ -13,10 +11,12 @@ import subprocess
 import sys
 from perception.object_classifier import (
     classify_detections,
+    detection_priority_score,
     create_scene_summary,
 )
 
-YOLO_MODEL_PATH = "yolov8s-world.pt"
+PROJECT_DIR = Path(__file__).resolve().parent
+YOLO_MODEL_PATH = PROJECT_DIR / "yolov8s-world.pt"
 YOLO_CLASSES = [
     "person",
     "wheelchair",
@@ -115,12 +115,13 @@ YOLO_CLASSES = [
 ]
 SEGMENTATION_MODEL = "facebook/mask2former-swin-small-cityscapes-semantic"
 
-DEFAULT_IMAGE = "research/gbhjn.jpg"
+DEFAULT_IMAGE = PROJECT_DIR / "research/gbhjn.jpg"
 CONFIDENCE = 0.25
 IOU_THRESHOLD = 0.45
 VOICE_NAME = "en-US-EmmaMultilingualNeural"
 VOICE_RATE = "-3%"
 VOICE_PITCH = "+0Hz"
+NEURAL_VOICE_TIMEOUT = 4.0
 
 BOTTOM_REGION_START = 0.50
 OBSTACLE_PADDING = 0.15
@@ -143,6 +144,7 @@ CATEGORY_COLORS = {
     "obstacles": (255, 0, 255),
     "buildings": (180, 120, 60),
     "nature": (80, 180, 80),
+    "household": (180, 110, 30),
     "unknown": (190, 190, 190),
 }
 
@@ -166,12 +168,37 @@ def get_device():
     return torch.device("cpu")
 
 
+def load_prompts(path):
+    # The cache belongs to this exact list of YOLO-World v1 prompts, in order.
+    # Loading these 93 vectors avoids rebuilding them with CLIP on every launch.
+    from zipfile import BadZipFile
+    try:
+        with np.load(path, allow_pickle=False) as cache:
+            if cache["labels"].tolist() != YOLO_CLASSES:
+                return None
+            features = cache["features"]
+            if features.shape != (1, len(YOLO_CLASSES), 512) or features.dtype != np.float32:
+                return None
+            if not np.allclose(np.linalg.norm(features, axis=-1), 1.0, atol=1e-4):
+                return None
+            return torch.from_numpy(features)
+    except (OSError, EOFError, KeyError, ValueError, BadZipFile, TypeError):
+        return None
+
+
 def load_detection_model():
     print(
         f"\nLoading YOLO-World with {len(YOLO_CLASSES)} object prompts..."
     )
     model = YOLOWorld(YOLO_MODEL_PATH)
-    model.set_classes(YOLO_CLASSES)
+    features = load_prompts(PROJECT_DIR / "world-prompts.npz")
+    if features is None or not hasattr(model.model, "txt_feats"):
+        model.set_classes(YOLO_CLASSES)
+    else:
+        # Same fields set by YOLOWorld.set_classes() on a fresh detector.
+        model.model.txt_feats = features
+        model.model.model[-1].nc = len(YOLO_CLASSES)
+        model.model.names = list(YOLO_CLASSES)
     return model
 
 
@@ -212,27 +239,22 @@ def classify_yolo_result(
     if boxes is None:
         return []
 
-    detections = []
-
-    for box in boxes:
-        class_id = int(box.cls[0])
-        track_ids = getattr(box, "id", None)
-        track_id = None
-
-        if track_ids is not None:
-            track_value = track_ids[0]
-            track_id = int(
-                track_value.item()
-                if hasattr(track_value, "item")
-                else track_value
-            )
-
-        detections.append({
-            "class_name": yolo_model.names[class_id],
-            "confidence": float(box.conf[0]),
-            "box": [float(value) for value in box.xyxy[0].tolist()],
-            "track_id": track_id,
-        })
+    # Transfer all boxes together rather than synchronizing with the GPU
+    # for each coordinate, confidence score and track ID.
+    boxes = boxes.numpy()
+    track_ids = boxes.id
+    names = yolo_model.names
+    detections = [
+        {
+            "class_name": names[int(class_id)],
+            "confidence": float(confidence),
+            "box": coordinates.tolist(),
+            "track_id": int(track_ids[index]) if track_ids is not None else None,
+        }
+        for index, (class_id, confidence, coordinates) in enumerate(
+            zip(boxes.cls, boxes.conf, boxes.xyxy)
+        )
+    ]
 
     return classify_detections(
         detections,
@@ -308,48 +330,58 @@ def draw_classified_detections(image, detections):
     return output
 
 
+PLURAL_LABELS = {"stairs", "keys", "shoes", "headphones", "people"}
+
+
 def format_object(name, count):
     if name == "person":
         return "a person" if count == 1 else f"{count} people"
+    if name in PLURAL_LABELS or name == "clothing":
+        return name
     if count == 1:
         article = "an" if name[:1].lower() in "aeiou" else "a"
         return f"{article} {name}"
-    if name == "bus":
-        return f"{count} buses"
-    if name.endswith("s"):
-        return f"{count} {name}"
+    if name == "computer mouse":
+        return f"{count} computer mice"
+    if name == "knife":
+        return f"{count} knives"
+    if name.endswith(("s", "ch", "sh", "x")):
+        return f"{count} {name}es"
     return f"{count} {name}s"
 
 
-def describe_objects(detections):
-    parts = []
-    counts = Counter(
-        (detection["position"], detection["label"])
-        for detection in detections
-        if detection.get("position") in ZONE_NAMES
-    )
-
-    for position in ZONE_NAMES:
-        objects = [
-            (name, count)
-            for (zone, name), count in counts.items()
-            if zone == position
-        ]
-
-        if objects:
-            description = ", ".join(
-                format_object(name, count)
-                for name, count in objects
-            )
-            parts.append(f"{ZONE_SPOKEN_LABELS[position]}: {description}")
-
-    if not parts:
+def describe_objects(detections, max_groups=4):
+    valid = [item for item in detections if item.get("position") in ZONE_NAMES]
+    if not valid or max_groups <= 0:
         return "No objects detected."
 
-    return ". ".join(parts) + "."
+    clear = [item for item in valid if item.get("confidence", 0) >= 0.40]
+    if not clear:
+        best = max(valid, key=lambda item: item.get("confidence", 0))
+        location = ZONE_SPOKEN_LABELS[best["position"]].lower()
+        return f"Possibly {format_object(best['label'], 1)} {location}."
+
+    # Keep every box for the count, then limit the number of spoken groups.
+    counts = {}
+    for item in sorted(clear, key=detection_priority_score):
+        key = (item["label"], item["position"])
+        counts[key] = counts.get(key, 0) + 1
+    phrases = [
+        f"{format_object(label, count)} {ZONE_SPOKEN_LABELS[zone].lower()}"
+        for (label, zone), count in list(counts.items())[:max_groups]
+    ]
+    if len(phrases) == 1:
+        description = phrases[0]
+    elif len(phrases) == 2:
+        description = " and ".join(phrases)
+    else:
+        description = ", ".join(phrases[:-1]) + ", and " + phrases[-1]
+    return f"I can see {description}."
 
 
 def load_segmentation_model(device):
+    from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
+
     print("\nLoading Mask2Former...")
 
     processor = AutoImageProcessor.from_pretrained(
@@ -521,7 +553,8 @@ def analyze_sidewalk(sidewalk_mask, road_mask, free_mask):
         road_zone = road_bottom[:, x1:x2]
         free_zone = free_bottom[:, x1:x2]
 
-        total_pixels = sidewalk_zone.size
+        # A very narrow image can leave the first two zones empty.
+        total_pixels = max(1, sidewalk_zone.size)
         sidewalk_pixels = np.count_nonzero(sidewalk_zone)
         road_pixels = np.count_nonzero(road_zone)
         free_pixels = np.count_nonzero(free_zone)
@@ -565,51 +598,32 @@ def add_analysis_boundary(image):
     return output
 
 
-def create_mask_visualization(image, mask, color):
-    output = image.copy()
-    overlay = np.zeros_like(image)
-    overlay[:] = color
-
+def blend_mask(output, image, mask, color, opacity):
     selected = mask > 0
-
+    # OpenCV returns None for zero selected pixels, common in indoor scenes.
+    if not np.any(selected):
+        return
+    pixels = image[selected]
     output[selected] = cv2.addWeighted(
-        image[selected],
-        0.45,
-        overlay[selected],
-        0.55,
+        pixels,
+        1.0 - opacity,
+        np.full_like(pixels, color),
+        opacity,
         0
     )
 
+
+def create_mask_visualization(image, mask, color):
+    output = image.copy()
+    blend_mask(output, image, mask, color, 0.55)
     return add_analysis_boundary(output)
 
 
 def create_free_space_visualization(image, sidewalk_mask, free_mask):
     output = image.copy()
 
-    sidewalk_layer = np.zeros_like(image)
-    sidewalk_layer[:] = (0, 165, 255)
-
-    free_layer = np.zeros_like(image)
-    free_layer[:] = (0, 220, 0)
-
-    sidewalk_selected = sidewalk_mask > 0
-    free_selected = free_mask > 0
-
-    output[sidewalk_selected] = cv2.addWeighted(
-        image[sidewalk_selected],
-        0.45,
-        sidewalk_layer[sidewalk_selected],
-        0.55,
-        0
-    )
-
-    output[free_selected] = cv2.addWeighted(
-        image[free_selected],
-        0.35,
-        free_layer[free_selected],
-        0.65,
-        0
-    )
+    blend_mask(output, image, sidewalk_mask, (0, 165, 255), 0.55)
+    blend_mask(output, image, free_mask, (0, 220, 0), 0.65)
 
     return add_analysis_boundary(output)
 
@@ -617,18 +631,7 @@ def create_free_space_visualization(image, sidewalk_mask, free_mask):
 def create_combined_visualization(image, free_mask, detections):
     output = image.copy()
 
-    green_layer = np.zeros_like(image)
-    green_layer[:] = (0, 220, 0)
-
-    selected = free_mask > 0
-
-    output[selected] = cv2.addWeighted(
-        image[selected],
-        0.4,
-        green_layer[selected],
-        0.6,
-        0
-    )
+    blend_mask(output, image, free_mask, (0, 220, 0), 0.6)
 
     output = draw_classified_detections(output, detections)
     return add_analysis_boundary(output)
@@ -653,7 +656,21 @@ def build_report(results):
     )
 
 
+def offline_voice():
+    return os.getenv("VISIONGUIDE_OFFLINE_VOICE", "").lower() in {"1", "yes", "true"}
+
+
+def speak_locally(text):
+    try:
+        subprocess.run(["/usr/bin/say", text], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"System voice unavailable: {error}")
+
+
 def speak_text(text):
+    if offline_voice():
+        speak_locally(text)
+        return
     audio_path = None
 
     try:
@@ -672,13 +689,14 @@ def speak_text(text):
                 rate=VOICE_RATE,
                 pitch=VOICE_PITCH,
             )
-            await communicate.save(audio_path)
+            await asyncio.wait_for(communicate.save(audio_path), timeout=NEURAL_VOICE_TIMEOUT)
 
         asyncio.run(generate_audio())
-        subprocess.run(["afplay", audio_path], check=False)
+        subprocess.run(["/usr/bin/afplay", audio_path], check=True)
 
     except Exception as error:
         print(f"Neural voice error: {error}")
+        speak_locally(text)
 
     finally:
         if audio_path and os.path.exists(audio_path):
@@ -728,6 +746,7 @@ def main():
         yolo_result,
         yolo_model,
         image_width=width,
+        image_height=height,
     )
 
     print("\nYOLO detections:")
@@ -749,16 +768,34 @@ def main():
         f"({category_text})"
     )
 
-    processor, segmentation_model = load_segmentation_model(device)
+    object_report = describe_objects(classified_detections)
+    print("\nObject report:")
+    print(object_report)
 
-    print("\nRunning Mask2Former segmentation...")
+    output_dir = Path("research/results")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = image_file.stem
+    detected_path = output_dir / f"{stem}_detected.jpg"
+    if not cv2.imwrite(
+        str(detected_path), draw_classified_detections(image, classified_detections)
+    ):
+        raise RuntimeError(f"Unable to save image: {detected_path}")
+    print(f"Saved detections: {detected_path}")
+    speak_text(object_report)
 
-    segmentation = run_segmentation(
-        image,
-        processor,
-        segmentation_model,
-        device
-    )
+    # The optional segmentation model may be unavailable on an offline machine.
+    try:
+        processor, segmentation_model = load_segmentation_model(device)
+        print("\nRunning Mask2Former segmentation...")
+        segmentation = run_segmentation(
+            image,
+            processor,
+            segmentation_model,
+            device
+        )
+    except (OSError, ImportError, RuntimeError, ValueError) as error:
+        print(f"Segmentation unavailable: {error}", file=sys.stderr)
+        return
 
     print_class_statistics(segmentation, segmentation_model)
 
@@ -777,11 +814,7 @@ def main():
         free_mask
     )
 
-    object_report = describe_objects(classified_detections)
     free_space_report = build_report(results)
-
-    print("\nObject report:")
-    print(object_report)
 
     print("\nMask2Former sidewalk analysis:")
 
@@ -797,22 +830,7 @@ def main():
     print("\nFree space report:")
     print(free_space_report)
 
-    speech = object_report
-
-    print("\nVoice output:")
-
-    speak_text(speech)
-
-    output_dir = Path("research/results")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    stem = image_file.stem
-
     outputs = {
-        output_dir / f"{stem}_detected.jpg": draw_classified_detections(
-            image,
-            classified_detections,
-        ),
         output_dir / f"{stem}_segmentation.jpg": (
             create_segmentation_visualization(
                 image,

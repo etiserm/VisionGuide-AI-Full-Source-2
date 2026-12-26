@@ -9,11 +9,11 @@ bathroom objects.
 
 ## Prepare the Core ML model
 
-The compiled model is not included while redistribution terms are being
-reviewed; the matching object-label list is included. If you edit `VisionGuide/Models/VisionGuideClasses.json`, the
-model must also be exported again. The exporter reads that JSON file directly
-and stages the replacement before swapping app resources, so a failed export
-leaves the previous model in place. After export, add `VisionGuide.mlmodelc` to the app target’s **Copy Bundle Resources** so the runtime can load it.
+Xcode automatically includes `ios/VisionGuide/Models/VisionGuide.mlmodelc` when
+it is present. If you downloaded the local archive with the compiled model,
+open the Xcode project and run it. A GitHub checkout contains the label list.
+Use the exporter to prepare its model before testing recognition. Re-export
+the model whenever you change `VisionGuide/Models/VisionGuideClasses.json`.
 
 From the project root, run:
 
@@ -41,18 +41,36 @@ installed female English voice; the lower-right selects the best installed
 male English voice. Tapping either plays a sample. These preferences are
 saved on the iPhone.
 
-Tap the large center area to start the camera. Once it is running, tap the same
-area to hear a description of the current view. **Repeat guide** replays the
-instructions. **More settings** contains the analysis pause control, detection
-sensitivity, and the optional rare uncertain-object alerts.
+Activate the camera button to start the camera and get the first description
+as soon as recognition is ready. Activate the same button again for a new
+description. With VoiceOver on, focus **Camera** and double-tap anywhere.
+You can also double-tap with two fingers from within the app. VoiceOver reads
+the result, and the text stays available on screen. **Stop camera** turns the
+camera off. **Repeat last description** reads the previous result without
+a new capture.
+
+Manual descriptions prioritize scores of 0.40 or higher. If only weaker
+matches clear your threshold, the app says “Possibly” and names the top
+candidate without estimating a distance. If nothing clears the threshold,
+it says it cannot clearly identify an object.
+
+**Start auto descriptions** starts a session that describes changes in the
+type, location or count of the main objects in view. The app waits for the scene to stabilize
+and leaves at least eight seconds between automatic descriptions. **Stop auto
+descriptions** turns off this mode and leaves the camera running. Stopping or
+pausing the camera, or leaving the app, ends the session.
+
+**More settings**
+contains the detection threshold and optional automatic announcements, rare
+uncertainty alerts, and approximate step estimates. These options start off.
 
 ## Make the English voice more natural
 
 `SpeechController` offers exactly two choices: the best installed female
 English voice and the best installed male English voice. It prefers Premium,
-then Enhanced, then Standard quality; Ava and Evan are preferred when their
-quality matches other voices. Tapping either lower corner plays a short sample
-in that voice. The selected voice is remembered on the iPhone.
+then Enhanced, then Standard quality. A voice button plays a sample when its
+voice is installed and gives setup instructions when it is missing. The iPhone
+remembers the selected voice.
 
 For the most natural sound, download an Enhanced or Premium English voice for each gender in
 **Settings → Accessibility → Read & Speak → Voices → English**. The app shows
@@ -64,14 +82,12 @@ is on. The app ducks other audio while speaking, then releases the audio session
 The status line under the camera status shows whether a voice is starting,
 speaking, muted or unavailable.
 
-The camera preview runs at the low VGA resolution. The model analyzes up to
-four frames per second and drops late frames rather than building up stale work.
-The live object list stays internal to the camera flow; SwiftUI is notified only
-when the displayed object count changes. These changes reduce repeated model
-work and screen updates. Core ML loads when the camera starts and is released
-when the camera stops, so the idle screen does not retain the model in memory.
-The first camera start can take a little longer. Actual battery savings depend
-on the iPhone and usage. The app does not save or upload camera frames.
+The preview runs at VGA resolution. In manual mode the model analyzes a fresh
+frame when a description is requested. Automatic modes analyze up to four frames
+per second and drop late frames. A manual request can skip the wait between
+automatic frames. The camera delivers the result directly when analysis finishes.
+Core ML loads when the camera starts and is released when it stops. The app does
+not save or upload camera frames.
 
 For supported object classes, descriptions may include a broad step range. It is
 estimated from the back camera's horizontal field of view and a typical real-

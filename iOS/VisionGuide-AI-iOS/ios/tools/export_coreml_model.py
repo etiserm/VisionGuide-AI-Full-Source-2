@@ -119,7 +119,7 @@ def main():
     print(f"Saved iPhone model: {TARGET_MODEL}")
     print(f"Compiled iPhone model: {COMPILED_MODEL}")
     print(f"Saved object labels: {TARGET_LABELS}")
-    print("The Xcode target includes both files as build resources.")
+    print("Xcode will copy the compiled model and labels into the app on the next build.")
 
 
 if __name__ == "__main__":

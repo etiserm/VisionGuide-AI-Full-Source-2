@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreMedia
 import CoreVideo
 
 final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -10,36 +11,72 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published private(set) var modelAvailable = false
     @Published private(set) var isModelLoading = false
     @Published private(set) var modelMessage = "Recognition model loads when the camera starts."
-    // The latest boxes are internal to the camera flow; publishing every frame would
-    // make SwiftUI rebuild the screen for each inference result.
-    private(set) var latestDetections: [ObjectDetection] = []
-    @Published private(set) var detectedObjectCount = 0
-
+    @Published private(set) var handsFreeEnabled = false
     @Published var sensitivity: Double {
         didSet { UserDefaults.standard.set(sensitivity, forKey: "confidenceThreshold") }
     }
 
+    @Published var automaticAnnouncementsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(automaticAnnouncementsEnabled, forKey: "automaticAnnouncementsEnabled")
+            objectTracks.removeAll()
+            updateAnalysisOptions()
+        }
+    }
+
     @Published var uncertaintyAlertsEnabled: Bool {
-        didSet { UserDefaults.standard.set(uncertaintyAlertsEnabled, forKey: "uncertaintyAlertsEnabled") }
+        didSet {
+            UserDefaults.standard.set(uncertaintyAlertsEnabled, forKey: "uncertaintyAlertsEnabled")
+            uncertainTracks.removeAll()
+            updateAnalysisOptions()
+        }
+    }
+
+    @Published var distanceEstimatesEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(distanceEstimatesEnabled, forKey: "distanceEstimatesEnabled")
+            updateAnalysisOptions()
+        }
     }
 
     let session = AVCaptureSession()
     var onEvent: ((String) -> Bool)?
+    var onFailure: ((String) -> Void)?
+    var onHandsFreeDescription: ((String) -> Bool)?
 
     private let sessionQueue = DispatchQueue(label: "visionguide.camera.session")
-    private let inferenceQueue = DispatchQueue(label: "visionguide.camera.inference")
+    private let inferenceQueue = DispatchQueue(label: "visionguide.camera.inference", qos: .userInitiated)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let stateLock = NSLock()
     private var frameProcessor: FrameProcessor?
     private var isConfigured = false
+    private var sessionObservers: [NSObjectProtocol] = []
     private var pausedStorage = false
     private var analysisEnabledStorage = false
     private var modelGeneration = 0
-    private var lastInferenceTime: TimeInterval = 0
-    private let inferenceInterval: TimeInterval = 0.25
-    private var horizontalFieldOfViewDegrees: CGFloat?
+    private var analysisGeneration = 0
+    private var earliestFrameTime: TimeInterval = .infinity
+    private var continuousAnalysis = false
+    private var estimateDistance = false
+    private var requestedFrameTime: TimeInterval?
     // Accessed only on inferenceQueue.
-    private var isLoadingModel = false
+    private var lastInferenceTime: TimeInterval = 0
+    private var lastAttemptedRequest: TimeInterval?
+    private var lastCompletedRequest: TimeInterval?
+    private let inferenceInterval: TimeInterval = 0.25
+    private let maximumResultAge: TimeInterval = 1.5
+    private var horizontalFieldOfViewDegrees: CGFloat?
+    private var lastAnalyzedFrameTime: TimeInterval?
+    private struct DescriptionRequest {
+        let id: UUID
+        let requestedAt: TimeInterval
+        let result: CheckedContinuation<String?, Never>
+    }
+    private var descriptionRequest: DescriptionRequest?
+    private var descriptionDeadline: Task<Void, Never>?
+    private var didAnalysisFail = false
+    private var consecutiveFailures = 0
+    private var awaitingFirstInference = true
 
     private struct TrackState {
         var consecutiveFrames = 0
@@ -52,12 +89,17 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var uncertainTracks: [String: TrackState] = [:]
     private var lastAutomaticSpeechTime: TimeInterval = 0
     private var lastUncertaintySpeechTime: TimeInterval = 0
+    private var handsFreeCandidate: [String] = []
+    private var handsFreeCandidateFrames = 0
+    private var handsFreeCandidateSince: TimeInterval = 0
+    private var lastDescribedScene: [String] = []
+    private var lastHandsFreeDescription: TimeInterval?
 
     private let urgentLabels: Set<String> = [
         "car", "truck", "bus", "motorcycle", "bicycle", "scooter",
         "stairs", "staircase", "pothole", "curb", "kerb",
         "construction barrier", "barrier", "traffic cone", "bollard",
-        "pole", "manhole", "person", "pedestrian", "wheelchair", "dog",
+        "pole", "manhole cover", "person", "pedestrian", "wheelchair", "dog",
     ]
 
     private var wantsCameraRunning: Bool {
@@ -72,16 +114,38 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         return modelGeneration
     }
 
+    private var currentAnalysisGeneration: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return analysisGeneration
+    }
+
+    private static var hostTime: TimeInterval {
+        CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
     override init() {
         sensitivity = UserDefaults.standard.object(forKey: "confidenceThreshold") as? Double ?? 0.25
-        uncertaintyAlertsEnabled = UserDefaults.standard.object(forKey: "uncertaintyAlertsEnabled") as? Bool ?? true
+        automaticAnnouncementsEnabled = UserDefaults.standard.bool(forKey: "automaticAnnouncementsEnabled")
+        uncertaintyAlertsEnabled = UserDefaults.standard.bool(forKey: "uncertaintyAlertsEnabled")
+        distanceEstimatesEnabled = UserDefaults.standard.bool(forKey: "distanceEstimatesEnabled")
         super.init()
+        updateAnalysisOptions()
+    }
+
+    deinit {
+        for observer in sessionObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
     func start() {
         guard !isCameraRunning, !isStartingCamera else { return }
+        awaitingFirstInference = true
+        consecutiveFailures = 0
+        resetAnalysisHistory()
         stateLock.lock()
         analysisEnabledStorage = true
+        analysisGeneration += 1
+        earliestFrameTime = .infinity
         let generation = modelGeneration
         stateLock.unlock()
         isStartingCamera = true
@@ -96,28 +160,23 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 DispatchQueue.main.async {
                     guard self.wantsCameraRunning,
                           self.currentModelGeneration == generation
-                    else {
-                        self.isStartingCamera = false
-                        return
-                    }
+                    else { return }
                     if granted {
                         self.configureAndStartSession(generation: generation)
                     } else {
-                        self.isStartingCamera = false
-                        self.statusMessage = "Camera access was not allowed."
+                        self.failToStart("Camera access was not allowed.")
                     }
                 }
             }
         case .denied, .restricted:
-            isStartingCamera = false
-            statusMessage = "Allow camera access in iPhone Settings to start."
+            failToStart("Allow camera access in iPhone Settings to start.")
         @unknown default:
-            isStartingCamera = false
-            statusMessage = "Camera permission status is unavailable."
+            failToStart("Camera permission status is unavailable.")
         }
     }
 
     func stop() {
+        setHandsFreeEnabled(false)
         isStartingCamera = false
         isCameraRunning = false
         isPaused = false
@@ -125,10 +184,12 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         pausedStorage = false
         analysisEnabledStorage = false
         modelGeneration += 1
+        analysisGeneration += 1
+        earliestFrameTime = .infinity
         stateLock.unlock()
         statusMessage = "Camera is not running."
-        latestDetections = []
-        detectedObjectCount = 0
+        finishDescription(with: nil)
+        resetAnalysisHistory()
         objectTracks.removeAll(keepingCapacity: false)
         uncertainTracks.removeAll(keepingCapacity: false)
         modelAvailable = false
@@ -138,39 +199,144 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         inferenceQueue.async { [weak self] in
             guard let self else { return }
             self.frameProcessor = nil
-            self.isLoadingModel = false
         }
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if self.session.isRunning {
+            for observer in self.sessionObservers { NotificationCenter.default.removeObserver(observer) }
+            self.sessionObservers.removeAll()
+            if self.session.isRunning || self.session.isInterrupted {
                 self.session.stopRunning()
             }
         }
     }
 
-    func togglePause() {
-        stateLock.lock()
-        pausedStorage.toggle()
-        let paused = pausedStorage
-        stateLock.unlock()
-
-        DispatchQueue.main.async {
-            self.isPaused = paused
-            self.statusMessage = paused ? "Live analysis is paused." : "Camera is running."
+    // Install and remove observers on sessionQueue. A late notification from a
+    // stopped session must not close a new session using the same camera.
+    private func observeSession(generation: Int) {
+        let failures: [(Notification.Name, String)] = [
+            (AVCaptureSession.runtimeErrorNotification, "The camera stopped unexpectedly. Tap Camera to try again."),
+            (AVCaptureSession.wasInterruptedNotification, "The camera was interrupted. Tap Camera to try again."),
+        ]
+        for (name, message) in failures {
+            let token = NotificationCenter.default.addObserver(
+                forName: name, object: session, queue: nil
+            ) { [weak self] _ in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentModelGeneration == generation else { return }
+                    self.stopAfterFailure(message)
+                }
+            }
+            sessionObservers.append(token)
         }
     }
 
-    func describeCurrentView() -> String {
+    private func stopAfterFailure(_ message: String) {
+        stop()
+        statusMessage = message
+        onFailure?(message)
+    }
+
+    private func failToStart(_ message: String) {
+        stop()
+        statusMessage = message
+    }
+
+    func togglePause() {
+        guard isCameraRunning else { return }
+        stateLock.lock()
+        pausedStorage.toggle()
+        let paused = pausedStorage
+        analysisGeneration += 1
+        earliestFrameTime = paused ? .infinity : Self.hostTime
+        stateLock.unlock()
+
+        finishDescription(with: nil)
+        resetAnalysisHistory()
+        if paused { setHandsFreeEnabled(false) }
+        isPaused = paused
+        statusMessage = paused ? "Live analysis is paused." : cameraRunningStatus
+    }
+
+    @MainActor
+    func describeCurrentView() async -> String? {
+        guard !Task.isCancelled else { return nil }
         if isPaused {
             return "Camera analysis is paused. Resume it to describe the current view."
         }
+        guard isCameraRunning else { return nil }
         guard modelAvailable else {
             return isModelLoading
                 ? "Object recognition is loading. Please try again in a moment."
                 : "Object recognition is currently unavailable."
         }
-        return SceneDescription.make(from: latestDetections)
+
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { result in
+                guard !Task.isCancelled else {
+                    result.resume(returning: nil)
+                    return
+                }
+                finishDescription(with: nil)
+                didAnalysisFail = false
+                let requestedAt = Self.hostTime
+                descriptionRequest = DescriptionRequest(id: id, requestedAt: requestedAt, result: result)
+                stateLock.lock()
+                requestedFrameTime = requestedAt
+                stateLock.unlock()
+                // Core ML can compile its first prediction lazily. Allow time for
+                // warm-up, but always require a fresh frame, even on first launch.
+                let timeout: TimeInterval = awaitingFirstInference ? 8 : maximumResultAge
+                descriptionDeadline = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(timeout))
+                    } catch {
+                        return
+                    }
+                    guard self.descriptionRequest?.id == id else { return }
+                    self.finishDescription(with: self.didAnalysisFail
+                        ? "I couldn't analyze a recent camera frame. Please try again."
+                        : "I haven't analyzed a fresh camera frame yet. Please try again.")
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard self?.descriptionRequest?.id == id else { return }
+                self?.finishDescription(with: nil)
+            }
+        }
+    }
+
+    private func finishDescription(with message: String?) {
+        guard let request = descriptionRequest else { return }
+        descriptionRequest = nil
+        descriptionDeadline?.cancel()
+        descriptionDeadline = nil
+        stateLock.lock()
+        requestedFrameTime = nil
+        stateLock.unlock()
+        request.result.resume(returning: message)
+    }
+
+    private func updateAnalysisOptions() {
+        stateLock.lock()
+        continuousAnalysis = handsFreeEnabled || automaticAnnouncementsEnabled || uncertaintyAlertsEnabled
+        estimateDistance = distanceEstimatesEnabled
+        stateLock.unlock()
+    }
+
+    func setHandsFreeEnabled(_ enabled: Bool) {
+        guard handsFreeEnabled != enabled else { return }
+        handsFreeEnabled = enabled
+        updateAnalysisOptions()
+        handsFreeCandidate.removeAll()
+        handsFreeCandidateFrames = 0
+        lastDescribedScene.removeAll()
+        lastHandsFreeDescription = nil
+        objectTracks.removeAll()
+        uncertainTracks.removeAll()
     }
 
     private func configureAndStartSession(generation: Int) {
@@ -181,28 +347,14 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                   self.currentModelGeneration == generation
             else { return }
             guard !self.isConfigured else {
-                if self.wantsCameraRunning,
-                   self.currentModelGeneration == generation,
-                   !self.session.isRunning {
-                    self.session.startRunning()
-                }
-                if (!self.wantsCameraRunning || self.currentModelGeneration != generation),
-                   self.session.isRunning {
-                    self.session.stopRunning()
-                }
-                DispatchQueue.main.async {
-                    guard self.wantsCameraRunning,
-                          self.currentModelGeneration == generation
-                    else { return }
-                    self.isStartingCamera = false
-                    self.isCameraRunning = true
-                    self.statusMessage = self.cameraRunningStatus
-                }
+                self.startConfiguredSession(generation: generation)
                 return
             }
 
             self.session.beginConfiguration()
-            self.session.sessionPreset = .vga640x480
+            if self.session.canSetSessionPreset(.vga640x480) {
+                self.session.sessionPreset = .vga640x480
+            }
             var cameraInput: AVCaptureDeviceInput?
 
             do {
@@ -243,23 +395,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 self.stateLock.lock()
                 self.horizontalFieldOfViewDegrees = fieldOfView > 0 ? fieldOfView : nil
                 self.stateLock.unlock()
-                if self.wantsCameraRunning,
-                   self.currentModelGeneration == generation {
-                    self.session.startRunning()
-                }
-                if (!self.wantsCameraRunning || self.currentModelGeneration != generation),
-                   self.session.isRunning {
-                    self.session.stopRunning()
-                }
-
-                DispatchQueue.main.async {
-                    guard self.wantsCameraRunning,
-                          self.currentModelGeneration == generation
-                    else { return }
-                    self.isStartingCamera = false
-                    self.isCameraRunning = true
-                    self.statusMessage = self.cameraRunningStatus
-                }
+                self.startConfiguredSession(generation: generation)
             } catch {
                 if let cameraInput,
                    self.session.inputs.contains(where: { $0 === cameraInput }) {
@@ -271,38 +407,50 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 self.videoOutput.setSampleBufferDelegate(nil, queue: nil)
                 self.isConfigured = false
                 self.session.commitConfiguration()
-                self.stateLock.lock()
-                let requestIsCurrent = self.modelGeneration == generation
-                if requestIsCurrent {
-                    self.analysisEnabledStorage = false
-                    self.modelGeneration += 1
-                }
-                let failedGeneration = requestIsCurrent ? self.modelGeneration : nil
-                self.stateLock.unlock()
-
-                if requestIsCurrent {
-                    self.inferenceQueue.async { [weak self] in
-                        self?.frameProcessor = nil
-                        self?.isLoadingModel = false
-                    }
-                }
                 DispatchQueue.main.async {
-                    guard let failedGeneration,
-                          self.currentModelGeneration == failedGeneration
-                    else { return }
-                    self.isStartingCamera = false
-                    self.isCameraRunning = false
-                    self.statusMessage = error.localizedDescription
-                    self.modelAvailable = false
-                    self.isModelLoading = false
-                    self.modelMessage = "Recognition model loads when the camera starts."
+                    guard self.currentModelGeneration == generation else { return }
+                    self.failToStart(error.localizedDescription)
                 }
             }
         }
     }
 
+    // Called on sessionQueue. Opening the capture gate here excludes frames from a previous run.
+    private func startConfiguredSession(generation: Int) {
+        guard wantsCameraRunning, currentModelGeneration == generation else { return }
+        observeSession(generation: generation)
+        if !session.isRunning { session.startRunning() }
+
+        let started = session.isRunning && !session.isInterrupted
+        stateLock.lock()
+        let requestIsCurrent = analysisEnabledStorage && modelGeneration == generation
+        if started && requestIsCurrent {
+            earliestFrameTime = Self.hostTime
+        }
+        stateLock.unlock()
+
+        guard requestIsCurrent else {
+            if started { session.stopRunning() }
+            return
+        }
+
+        DispatchQueue.main.async {
+            guard self.currentModelGeneration == generation else { return }
+            guard started else {
+                self.failToStart("The camera could not start. Tap to try again.")
+                return
+            }
+            self.isStartingCamera = false
+            self.statusMessage = self.cameraRunningStatus
+            self.isCameraRunning = true
+        }
+    }
+
     private var cameraRunningStatus: String {
-        if modelAvailable { return "Camera is running." }
+        if isPaused { return "Live analysis is paused." }
+        if modelAvailable {
+            return "Camera is running."
+        }
         return isModelLoading
             ? "Camera is running; object recognition is loading."
             : "Camera is running; object recognition is unavailable."
@@ -314,17 +462,10 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         modelMessage = "Loading object recognition…"
 
         inferenceQueue.async { [weak self] in
-            guard let self,
-                  self.frameProcessor == nil,
-                  !self.isLoadingModel
-            else {
-                return
-            }
+            guard let self, self.currentModelGeneration == generation else { return }
 
-            self.isLoadingModel = true
             do {
                 self.frameProcessor = try FrameProcessor()
-                self.isLoadingModel = false
                 DispatchQueue.main.async {
                     guard self.wantsCameraRunning,
                           self.currentModelGeneration == generation
@@ -333,21 +474,15 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                     self.isModelLoading = false
                     self.modelMessage = "Object model loaded."
                     if self.isCameraRunning {
-                        self.statusMessage = "Camera is running."
+                        self.statusMessage = self.cameraRunningStatus
                     }
                 }
             } catch {
-                self.isLoadingModel = false
                 DispatchQueue.main.async {
                     guard self.wantsCameraRunning,
                           self.currentModelGeneration == generation
                     else { return }
-                    self.modelAvailable = false
-                    self.isModelLoading = false
-                    self.modelMessage = error.localizedDescription
-                    if self.isCameraRunning {
-                        self.statusMessage = "Camera is running; object recognition is unavailable."
-                    }
+                    self.stopAfterFailure(error.localizedDescription)
                 }
             }
         }
@@ -362,51 +497,163 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         let isPausedNow = pausedStorage
         let analysisEnabledNow = analysisEnabledStorage
         let fieldOfView = horizontalFieldOfViewDegrees
+        let generation = analysisGeneration
+        let earliestFrame = earliestFrameTime
+        let continuous = continuousAnalysis
+        let requestedAt = requestedFrameTime
+        let shouldEstimateDistance = estimateDistance
         stateLock.unlock()
 
         guard analysisEnabledNow,
               !isPausedNow,
+              continuous || (requestedAt != nil && requestedAt != lastCompletedRequest),
               let processor = frameProcessor,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         else {
             return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastInferenceTime >= inferenceInterval else { return }
+        let now = Self.hostTime
+        let shouldPrioritize = requestedAt != nil && requestedAt != lastAttemptedRequest
+        guard (shouldPrioritize || now - lastInferenceTime >= inferenceInterval),
+              let clock = session.synchronizationClock
+        else { return }
+        // Frame timestamps use the capture session's clock. Convert them to the host
+        // clock used by requests so a queued pre-tap or pre-resume frame can't qualify.
+        let frameTime = CMTimeGetSeconds(CMSyncConvertTime(
+            CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+            from: clock,
+            to: CMClockGetHostTimeClock()
+        ))
+        guard frameTime.isFinite,
+              frameTime >= earliestFrame,
+              continuous || requestedAt.map({ frameTime >= $0 }) == true,
+              frameTime <= now,
+              now - frameTime < maximumResultAge
+        else { return }
         lastInferenceTime = now
+        let servesRequest = requestedAt.map { frameTime >= $0 } ?? false
+        if servesRequest { lastAttemptedRequest = requestedAt }
 
         do {
-            let detections = try processor.process(
-                pixelBuffer,
-                horizontalFieldOfViewDegrees: fieldOfView
-            )
+            let detections = try autoreleasepool {
+                let results = try processor.process(
+                    pixelBuffer,
+                    horizontalFieldOfViewDegrees: shouldEstimateDistance && (servesRequest || continuous) ? fieldOfView : nil
+                )
+                return RecognitionFilter.resolve(results)
+            }
+            guard Self.hostTime - frameTime < maximumResultAge else { return }
+            if servesRequest { lastCompletedRequest = requestedAt }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.wantsCameraRunning else { return }
-                self.handle(detections)
+                guard let self,
+                      self.isCameraRunning,
+                      self.currentAnalysisGeneration == generation
+                else { return }
+                self.handle(detections, capturedAt: frameTime)
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
-                self?.statusMessage = "Frame analysis failed: \(error.localizedDescription)"
+                guard let self,
+                      self.isCameraRunning,
+                      self.currentAnalysisGeneration == generation
+                else { return }
+                self.resetAnalysisHistory()
+                self.didAnalysisFail = true
+                self.consecutiveFailures += 1
+                if self.consecutiveFailures >= 3 {
+                    self.stopAfterFailure("Object recognition stopped after repeated errors. Tap Camera to try again.")
+                    return
+                }
+                let message = "Frame analysis failed: \(error.localizedDescription)"
+                if self.statusMessage != message { self.statusMessage = message }
             }
         }
     }
 
-    private func handle(_ detections: [ObjectDetection]) {
+    private func resetAnalysisHistory() {
+        lastAnalyzedFrameTime = nil
+        handsFreeCandidateFrames = 0
+        didAnalysisFail = false
+        // A missing frame breaks the consecutive-frame requirement. Keep existing
+        // announced flags through a brief pause or error to avoid repeating speech.
         frameNumber += 1
-        let accepted = detections
-            .filter { Double($0.confidence) >= sensitivity }
-            .sorted { $0.priorityScore < $1.priorityScore }
-        latestDetections = accepted
-        if detectedObjectCount != accepted.count {
-            detectedObjectCount = accepted.count
+    }
+
+    private func handle(_ detections: [ObjectDetection], capturedAt frameTime: TimeInterval) {
+        let now = Self.hostTime
+        guard now - frameTime < maximumResultAge else {
+            // The main queue may have received this result too late. Permit a retry.
+            if let requestedAt = descriptionRequest?.requestedAt, frameTime >= requestedAt {
+                inferenceQueue.async { [weak self] in
+                    if self?.lastCompletedRequest == requestedAt { self?.lastCompletedRequest = nil }
+                }
+            }
+            return
+        }
+        if let lastAnalyzedFrameTime, frameTime - lastAnalyzedFrameTime >= maximumResultAge {
+            resetAnalysisHistory()
+        }
+        lastAnalyzedFrameTime = frameTime
+        awaitingFirstInference = false
+        consecutiveFailures = 0
+        frameNumber += 1
+        let accepted = detections.filter { Double($0.confidence) >= sensitivity }
+        didAnalysisFail = false
+        let currentStatus = cameraRunningStatus
+        if statusMessage != currentStatus { statusMessage = currentStatus }
+
+        if let requestedAt = descriptionRequest?.requestedAt, frameTime >= requestedAt {
+            if handsFreeEnabled {
+                handsFreeCandidateFrames = 0
+                lastDescribedScene = SceneDescription.dominantObjects(from: accepted).map(\.id).sorted()
+                lastHandsFreeDescription = now
+            }
+            finishDescription(with: SceneDescription.make(from: accepted, includeDistance: distanceEstimatesEnabled))
+            return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
+        if handsFreeEnabled {
+            updateHandsFreeDescription(detections: accepted, capturedAt: frameTime)
+            return
+        }
+
+        if automaticAnnouncementsEnabled {
+            updateAutomaticAnnouncements(detections: accepted.sorted { $0.priorityScore < $1.priorityScore }, now: now)
+        }
+        if uncertaintyAlertsEnabled {
+            updateUncertaintyAlerts(detections: detections, accepted: accepted, now: now)
+        }
+    }
+
+    private func updateHandsFreeDescription(detections: [ObjectDetection], capturedAt frameTime: TimeInterval) {
+        let objects = SceneDescription.dominantObjects(from: detections)
+        let scene = objects.map(\.id).sorted()
+        if handsFreeCandidateFrames == 0 || scene != handsFreeCandidate {
+            handsFreeCandidate = scene
+            handsFreeCandidateFrames = 1
+            handsFreeCandidateSince = frameTime
+            return
+        }
+        handsFreeCandidateFrames = min(handsFreeCandidateFrames + 1, 3)
+        guard handsFreeCandidateFrames >= 3, frameTime - handsFreeCandidateSince >= 0.6 else { return }
+        if scene.isEmpty {
+            lastDescribedScene.removeAll()
+            return
+        }
+        let now = Self.hostTime
+        guard scene != lastDescribedScene,
+              lastHandsFreeDescription.map({ now - $0 >= 8 }) ?? true,
+              onHandsFreeDescription?(SceneDescription.make(from: objects)) == true else { return }
+        lastDescribedScene = scene
+        lastHandsFreeDescription = now
+    }
+
+    private func updateAutomaticAnnouncements(detections: [ObjectDetection], now: TimeInterval) {
         var newEventDetections: [ObjectDetection] = []
         var seenObjectKeys = Set<String>()
 
-        for detection in accepted {
+        for detection in detections where urgentLabels.contains(detection.label) && detection.confidence >= 0.45 {
             let key = trackKey(for: detection)
             guard seenObjectKeys.insert(key).inserted else { continue }
             var state = objectTracks[key] ?? TrackState()
@@ -415,11 +662,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 : 1
             state.lastSeenFrame = frameNumber
 
-            // Keep general household detections available for on-demand descriptions,
-            // but don't speak every newly noticed item while the camera is running.
-            if state.consecutiveFrames >= 3,
-               !state.announced,
-               urgentLabels.contains(detection.label) {
+            if state.consecutiveFrames >= 3, !state.announced {
                 newEventDetections.append(detection)
             }
             objectTracks[key] = state
@@ -431,7 +674,8 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
            let mostImportant = newEventDetections.min(by: {
                $0.priorityScore < $1.priorityScore
            }) {
-            let message = automaticMessage(for: mostImportant)
+            let singleObject = detections.lazy.filter { $0.id == mostImportant.id }.prefix(2).count == 1
+            let message = automaticMessage(for: mostImportant, singleObject: singleObject)
             if onEvent?(message) == true {
                 lastAutomaticSpeechTime = now
                 let key = trackKey(for: mostImportant)
@@ -441,28 +685,19 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 }
             }
         }
-
-        updateUncertaintyAlerts(
-            detections: detections,
-            now: now
-        )
     }
 
     private func updateUncertaintyAlerts(
         detections: [ObjectDetection],
+        accepted: [ObjectDetection],
         now: TimeInterval
     ) {
-        guard uncertaintyAlertsEnabled else {
-            uncertainTracks.removeAll()
-            return
-        }
-
         removeStaleTracks(from: &uncertainTracks)
 
-        let confirmedHazardInPath = latestDetections.contains {
-            urgentLabels.contains($0.label) && isInForwardZone($0)
+        let confirmedObjectNearCenter = accepted.contains {
+            urgentLabels.contains($0.label) && $0.confidence >= 0.45 && isInForwardZone($0)
         }
-        guard !confirmedHazardInPath else { return }
+        guard !confirmedObjectNearCenter else { return }
 
         var stableCandidates: [ObjectDetection] = []
         var seenUncertainKeys = Set<String>()
@@ -498,7 +733,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         }
 
         let candidateKey = trackKey(for: candidate)
-        let message = "I may have noticed something in your path, but I'm not certain."
+        let message = "There may be an object near the center of the camera view."
         if onEvent?(message) == true {
             if var state = uncertainTracks[candidateKey] {
                 state.announced = true
@@ -521,7 +756,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             && detection.bottomRatio <= 0.32
     }
 
-    private func automaticMessage(for detection: ObjectDetection) -> String {
+    private func automaticMessage(for detection: ObjectDetection, singleObject: Bool) -> String {
         let label: String
         if detection.label == "person" {
             label = "A person"
@@ -534,7 +769,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
         let verb = detection.label == "stairs" ? "have appeared" : "has appeared"
         let position = SceneDescription.positionPhrase(for: detection.zone)
-        let distance = SceneDescription.distancePhrase(for: detection.distanceSteps)
+        let distance = distanceEstimatesEnabled && singleObject ? SceneDescription.distancePhrase(for: detection.distanceSteps) : ""
         return "\(label) \(verb) \(position)\(distance)."
     }
 }

@@ -7,13 +7,20 @@ The open-vocabulary detector includes both street-safety prompts and common
 household items such as furniture, kitchenware, appliances, electronics and
 bathroom objects.
 
+## Build 6
+
+The local ZIP includes the compiled model. Open `ios/VisionGuide/VisionGuide.xcodeproj`,
+choose your development team, and run on your iPhone. Use the center control
+for a fresh description or **Repeat last description** to hear it again.
+When VoiceOver is active, a two-finger double-tap also requests a description.
+See [the iOS guide](ios/README.md) for all controls.
+
 ## Refresh the Core ML model (optional)
 
-The compiled model and its matching object-label list are already included in
-this iOS project. If you edit `VisionGuide/Models/VisionGuideClasses.json`, the
-model must also be exported again. The exporter reads that JSON file directly
-and stages the replacement before swapping app resources, so a failed export
-leaves the previous model in place.
+Xcode automatically includes the compiled model when it is present in
+`ios/VisionGuide/Models/VisionGuide.mlmodelc`. A GitHub checkout includes the
+labels. Export the model before testing recognition, and re-export it if you
+edit the label list. See the [iOS run guide](ios/README.md) for current controls.
 
 From the project root, run:
 
@@ -41,10 +48,10 @@ installed female English voice; the lower-right selects the best installed
 male English voice. Tapping either plays a sample. These preferences are
 saved on the iPhone.
 
-Tap the large center area to start the camera. Once it is running, tap the same
-area to hear a description of the current view. **Repeat guide** replays the
-instructions. **More settings** contains the analysis pause control, detection
-sensitivity, and the optional rare uncertain-object alerts.
+Activate the camera button to start and get the first description. Use the same
+button for a new view. With VoiceOver on, focus **Camera** and double-tap anywhere,
+or double-tap with two fingers from within the app. **Repeat guide** replays the
+instructions. See the [iOS run guide](ios/README.md) for all controls.
 
 ## Make the English voice more natural
 

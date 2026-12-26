@@ -2,28 +2,40 @@ package org.visionguide.app
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class Speaker(val key: String, val title: String) {
     FEMALE("female", "Female"),
     MALE("male", "Male")
 }
 
-class VoiceController(context: Context) : TextToSpeech.OnInitListener {
+class VoiceController(context: Context) {
     private val preferences = context.getSharedPreferences("visionguide", Context.MODE_PRIVATE)
-    private val engine = TextToSpeech(context.applicationContext, this)
-    private var initialized = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var engineReady = false
+    private var voiceAvailable = false
     private var initializationFailed = false
-    private var pendingSpeech: Pair<String, Boolean>? = null
+    private var pendingSpeech: String? = null
+    private var speechTimeout: Runnable? = null
+    private var userInteracted = false
+    private var speakingId: String? = null
+    private var speakingAutomaticDescription = false
     private var closed = false
 
     var status by mutableStateOf("Preparing voice…")
+        private set
+    var voiceChoiceNote by mutableStateOf("")
         private set
     var speaker by mutableStateOf(
         if (preferences.getString("speaker", Speaker.FEMALE.key) == Speaker.MALE.key) {
@@ -38,12 +50,32 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
     var isMuted by mutableStateOf(false)
         private set
 
-    override fun onInit(result: Int) {
+    val volumePercent: Int get() = (volume * 100).roundToInt()
+
+    private val engine = TextToSpeech(context.applicationContext) { result ->
+        // Android can report startup failure before the constructor returns.
+        mainHandler.post { initialize(result) }
+    }
+
+    private val startupTimeout = Runnable {
+        if (!closed && !engineReady) {
+            initializationFailed = true
+            pendingSpeech = null
+            status = "Voice startup timed out. Check Android text-to-speech settings."
+        }
+    }
+
+    init {
+        mainHandler.postDelayed(startupTimeout, 10_000L)
+    }
+
+    private fun initialize(result: Int) {
+        mainHandler.removeCallbacks(startupTimeout)
         if (closed) return
         if (result != TextToSpeech.SUCCESS) {
             initializationFailed = true
             pendingSpeech = null
-            status = "Speech engine could not start."
+            status = "Speech engine could not start. Check Android text-to-speech settings."
             return
         }
         try {
@@ -53,117 +85,208 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
-            engine.setLanguage(Locale.US)
-            initialized = true
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String) {
+                    updateSpeechStatus(utteranceId, "Speaking…")
+                }
+
+                override fun onDone(utteranceId: String) {
+                    updateSpeechStatus(utteranceId, "Voice is ready.", finished = true)
+                }
+
+                override fun onStop(utteranceId: String, interrupted: Boolean) {
+                    updateSpeechStatus(utteranceId, "Voice is ready.", finished = true)
+                }
+
+                @Suppress("OVERRIDE_DEPRECATION")
+                override fun onError(utteranceId: String) {
+                    updateSpeechStatus(
+                        utteranceId,
+                        "Could not play speech. Check Android text-to-speech settings.",
+                        finished = true
+                    )
+                }
+            })
+            // A slow engine can still become available after the startup timeout.
+            initializationFailed = false
+            engineReady = true
             chooseVoice(speaker)
-            if (initializationFailed) return
         } catch (error: Exception) {
-            initialized = false
+            engineReady = false
             initializationFailed = true
             pendingSpeech = null
             status = "Speech setup failed: ${error.message ?: "check the text-to-speech engine"}"
             return
         }
-        if (pendingSpeech == null) status = "Voice is ready."
-        pendingSpeech?.let { (text, interrupt) ->
-            pendingSpeech = null
-            speak(text, interrupt)
+        val text = pendingSpeech
+        pendingSpeech = null
+        status = idleStatus()
+        if (text != null) speak(text)
+    }
+
+    fun refreshVoiceIfNeeded() {
+        if (!closed && engineReady && !voiceAvailable) {
+            chooseVoice(speaker)
+            status = idleStatus()
         }
     }
 
-    fun speak(text: String, interrupt: Boolean = false) {
-        if (closed || isMuted) return
-        if (initializationFailed) {
+    private fun clearTimeout() {
+        speechTimeout?.let { mainHandler.removeCallbacks(it) }
+        speechTimeout = null
+    }
+
+    private fun updateSpeechStatus(utteranceId: String, message: String, finished: Boolean = false) {
+        mainHandler.post {
+            if (!closed && speakingId == utteranceId) {
+                if (finished) {
+                    clearTimeout()
+                    speakingId = null
+                    speakingAutomaticDescription = false
+                }
+                status = message
+            }
+        }
+    }
+
+    fun speakGuideOnLaunch(text: String) {
+        if (!userInteracted && !isSpeaking) speak(text)
+    }
+
+    fun speak(text: String): Boolean {
+        userInteracted = true
+        if (closed || isMuted || text.isBlank()) return false
+        if (initializationFailed || (engineReady && !voiceAvailable)) {
             status = "Speech is unavailable. Check Android text-to-speech settings."
-            return
+            return false
         }
-        if (!initialized) {
-            pendingSpeech = text to interrupt
+        if (!engineReady) {
+            pendingSpeech = text
             status = "Voice is loading…"
-            return
+            return true
         }
-        val queueMode = if (interrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        speakingAutomaticDescription = false
         val parameters = android.os.Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
             putFloat(TextToSpeech.Engine.KEY_PARAM_PAN, 0f)
         }
-        val result = engine.speak(text, queueMode, parameters, "visionguide-${System.nanoTime()}")
-        status = if (result == TextToSpeech.SUCCESS) {
-            "Speaking with $voiceName."
-        } else {
-            "Speech failed. Check the installed text-to-speech engine and voice data."
+        val utteranceId = "visionguide-${System.nanoTime()}"
+        speakingId = utteranceId
+        status = "Preparing speech…"
+        clearTimeout()
+        val result = runCatching {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, parameters, utteranceId)
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (result != TextToSpeech.SUCCESS) {
+            speakingId = null
+            status = "Speech failed. Check the installed text-to-speech engine and voice data."
+            return false
+        }
+        // Some engines stop delivering callbacks after an audio interruption.
+        // Never let an abandoned utterance block every later automatic description.
+        val timeout = Runnable {
+            if (!closed && speakingId == utteranceId) {
+                stop()
+                status = "Speech was interrupted. Try again."
+            }
+        }
+        speechTimeout = timeout
+        mainHandler.postDelayed(timeout, 12_000L + text.length * 150L)
+        return true
+    }
+
+    fun speakWhenIdle(text: String): Boolean = !isSpeaking && speak(text)
+
+    val isSpeaking: Boolean
+        get() = speakingId != null || pendingSpeech != null
+
+    fun speakAutomaticDescription(text: String): Boolean {
+        if (!voiceAvailable || isSpeaking || !speak(text)) return false
+        speakingAutomaticDescription = true
+        return true
+    }
+
+    val isPreparing: Boolean get() = !engineReady && !initializationFailed && !closed
+
+    fun stopAutomaticDescription() {
+        if (speakingAutomaticDescription && isSpeaking) stop()
+    }
+
+    fun adjustVolume(amount: Float, announce: Boolean) {
+        volume = ((volume + amount) * 10).roundToInt().coerceIn(1, 10) / 10f
+        preferences.edit { putFloat("speechVolume", volume) }
+        if (announce) speak("Volume $volumePercent percent.")
+    }
+
+    fun selectSpeaker(selection: Speaker, announce: Boolean) {
+        speaker = selection
+        preferences.edit { putString("speaker", selection.key) }
+        val matchedPreference = chooseVoice(selection)
+        if (!announce && engineReady) status = idleStatus()
+        if (announce) {
+            speak(
+                if (matchedPreference) "Hello. This is your ${selection.title.lowercase()} voice."
+                else "Hello. This is the available English voice."
+            )
         }
     }
 
-    fun repeatInstructions() {
-        speak(
-            "Welcome to VisionGuide. Volume up is in the upper left corner. " +
-                "Volume down is in the upper right. Female voice is in the lower left. " +
-                "Male voice is in the lower right. Tap the center to start the camera. " +
-                "Tap the center again to hear a description.",
-            interrupt = true
-        )
-    }
-
-    fun adjustVolume(amount: Float) {
-        volume = (volume + amount).coerceIn(0.1f, 1f)
-        preferences.edit().putFloat("speechVolume", volume).apply()
-        speak("Volume ${(volume * 100).toInt()} percent.", interrupt = true)
-    }
-
-    fun selectSpeaker(selection: Speaker) {
-        speaker = selection
-        preferences.edit().putString("speaker", selection.key).apply()
-        chooseVoice(selection)
-        speak("Hello. This is your ${selection.title.lowercase()} voice.", interrupt = true)
-    }
-
-    fun toggleMute() {
+    fun toggleMute(announce: Boolean) {
         isMuted = !isMuted
         if (isMuted) {
-            pendingSpeech = null
-            engine.stop()
-            status = "Voice is muted."
+            stop()
+        } else if (announce) {
+            speak("Voice is on.")
         } else {
-            speak("Voice is on.", interrupt = true)
+            status = idleStatus()
         }
     }
 
-    private fun chooseVoice(selection: Speaker) {
-        if (!initialized) return
+    private fun chooseVoice(selection: Speaker): Boolean {
+        if (!engineReady) return false
         try {
-            val englishVoices = engine.voices.orEmpty()
-                .filter { it.locale.language == "en" }
-                .sortedWith(compareBy<Voice> { it.isNetworkConnectionRequired }.thenByDescending { it.quality })
+            // Include the current offline voice for engines with an empty catalogue.
+            val installed = runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
+            val fallback = listOfNotNull(runCatching { engine.voice }.getOrNull(), runCatching { engine.defaultVoice }.getOrNull())
+            val englishVoices = (installed + fallback)
+                .distinctBy { it.name }
+                .filter {
+                    it.locale.language == "en" && !it.isNetworkConnectionRequired &&
+                        TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty()
+                }
 
             val genderTokens = if (selection == Speaker.FEMALE) {
                 listOf("female", "woman", "samantha", "ava", "zira", "susan")
             } else {
                 listOf("male", "man", "daniel", "alex", "david", "mark")
             }
-            val selected = englishVoices.firstOrNull { voice ->
-                voiceMatchesHint(voice, genderTokens)
-            } ?: englishVoices.firstOrNull { it.locale.country == "US" }
-                ?: englishVoices.firstOrNull()
+            val selected = englishVoices
+                .sortedWith(
+                    compareByDescending<Voice> { voiceMatchesHint(it, genderTokens) }
+                        .thenByDescending { it.quality }
+                        .thenByDescending { it.locale.country == "US" }
+                        .thenBy { it.latency }
+                        .thenBy { it.name }
+                )
+                .firstOrNull { runCatching { engine.setVoice(it) == TextToSpeech.SUCCESS }.getOrDefault(false) }
 
             if (selected != null) {
-                engine.voice = selected
+                voiceAvailable = true
                 voiceName = selected.name
-                status = if (voiceMatchesHint(selected, genderTokens)) {
-                    "${selection.title} English voice selected."
-                } else {
-                    "Using the installed English voice; this phone may not label voice gender."
-                }
-            } else {
-                voiceName = "System default"
-                status = "No English voice is installed. Download one in Android text-to-speech settings."
+                val matched = voiceMatchesHint(selected, genderTokens)
+                voiceChoiceNote = if (matched) "" else "Using an installed English voice. Both options may sound the same."
+                return matched
             }
         } catch (error: Exception) {
-            initializationFailed = true
-            initialized = false
-            pendingSpeech = null
-            status = "Could not select a voice: ${error.message ?: "check text-to-speech settings"}"
+            voiceChoiceNote = "Could not select a voice: ${error.message ?: "check text-to-speech settings"}"
+            voiceAvailable = false
+            voiceName = "English voice unavailable"
+            return false
         }
+        voiceAvailable = false
+        voiceName = "English voice unavailable"
+        voiceChoiceNote = "Download an offline English voice in Android text-to-speech settings."
+        return false
     }
 
     private fun voiceMatchesHint(voice: Voice, hints: List<String>): Boolean {
@@ -176,15 +299,27 @@ class VoiceController(context: Context) : TextToSpeech.OnInitListener {
 
     fun close() {
         if (closed) return
+        mainHandler.removeCallbacks(startupTimeout)
+        stop()
         closed = true
-        pendingSpeech = null
-        engine.stop()
-        engine.shutdown()
+        runCatching { engine.shutdown() }
     }
 
     fun stop() {
+        if (closed) return
+        userInteracted = true
+        clearTimeout()
         pendingSpeech = null
-        engine.stop()
-        status = "Voice is ready."
+        speakingId = null
+        speakingAutomaticDescription = false
+        if (engineReady) runCatching { engine.stop() }
+        status = idleStatus()
+    }
+
+    private fun idleStatus(): String = when {
+        isMuted -> "Voice is muted."
+        voiceAvailable -> "Voice is ready."
+        initializationFailed || engineReady -> "Speech is unavailable. Check Android text-to-speech settings."
+        else -> "Preparing voice…"
     }
 }

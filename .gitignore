@@ -35,3 +35,6 @@ xcuserdata/
 *.jpg
 *.jpeg
 *.png
+
+# Local precomputed text features for the Python YOLO-World checkpoint
+world-prompts.npz

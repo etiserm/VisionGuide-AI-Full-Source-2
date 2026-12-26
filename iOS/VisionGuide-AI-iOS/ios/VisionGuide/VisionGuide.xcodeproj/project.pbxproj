@@ -91,6 +91,7 @@
 				D00000000000000000000002 /* Sources */,
 				D00000000000000000000003 /* Frameworks */,
 				D00000000000000000000004 /* Resources */,
+				D00000000000000000000005 /* Copy local recognition model */,
 			);
 			buildRules = (
 			);
@@ -143,6 +144,25 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		D00000000000000000000005 /* Copy local recognition model */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = (
+				"$(SRCROOT)/Models",
+			);
+			name = "Copy local recognition model";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/VisionGuide.mlmodelc",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nmodel=\"$SRCROOT/Models/VisionGuide.mlmodelc\"\ndestination=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/VisionGuide.mlmodelc\"\nif [ -e \"$destination\" ]; then\n    /bin/rm -rf \"$destination\"\nfi\nif [ -d \"$model\" ]; then\n    /usr/bin/ditto \"$model\" \"$destination\"\nelse\n    echo \"warning: VisionGuide.mlmodelc is missing. Follow the iOS README to prepare the recognition model.\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		D00000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -191,7 +211,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = PN8BUNX4TT;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -211,7 +230,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = PN8BUNX4TT;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

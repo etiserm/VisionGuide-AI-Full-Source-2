@@ -62,6 +62,7 @@ OBJECT_CATEGORIES = {
         "handrail",
         "manhole",
         "shopping cart",
+        "baby stroller",
         "construction barrier",
     },
     "buildings": {
@@ -79,6 +80,18 @@ OBJECT_CATEGORIES = {
         "bush",
         "grass",
         "flower",
+        "potted plant",
+    },
+    "household": {
+        "couch", "bed", "pillow", "cabinet", "bookshelf", "lamp",
+        "television", "laptop", "cell phone", "remote control", "keyboard",
+        "computer mouse", "headphones", "bottle", "cup", "glass", "bowl",
+        "plate", "fork", "knife", "spoon", "kettle", "microwave", "oven",
+        "stove", "refrigerator", "sink", "toilet", "bathtub", "shower",
+        "washing machine", "dishwasher", "book", "clock", "mirror", "vase",
+        "backpack", "handbag", "suitcase", "umbrella", "shoes", "clothing",
+        "box", "keys", "medicine bottle", "toothbrush", "towel",
+        "fire extinguisher", "smoke detector",
     },
 }
 
@@ -122,6 +135,7 @@ CATEGORY_PRIORITY = {
     "street_furniture": 6,
     "buildings": 7,
     "nature": 8,
+    "household": 8,
     "unknown": 9,
 }
 

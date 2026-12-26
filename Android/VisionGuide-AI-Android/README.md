@@ -1,51 +1,70 @@
 # VisionGuide AI for Android
 
 This is a native Android Studio project for the VisionGuide iPhone prototype. It
-uses 93 YOLO-World object prompts with ONNX Runtime Android. The exported
-ONNX model is not included while redistribution terms are being reviewed.
+uses 93 YOLO-World object prompts with ONNX Runtime Android. The local Build 6 archive includes the ONNX model. GitHub checkouts omit it while redistribution terms are being reviewed.
 
 ## Open and run
 
-1. Install Android Studio and an Android SDK for API 36. Android Studio includes
-   the JDK used by Gradle.
+1. Install Android Studio, Android SDK for API 36 and a JDK 21. Gradle uses
+   JDK 21 for its daemon, even when Android Studio starts with a newer JDK.
+   The app still targets Java 17 bytecode.
 2. Extract the archive, open the `VisionGuide-AI-Android` folder in Android
    Studio, and allow Gradle to sync.
-3. Connect an Android phone, select it in the run-device menu, and press **Run**.
-4. Add a legally obtained `visionguide.onnx` to `app/src/main/assets/` as described below.
+3. If missing, prepare `visionguide.onnx` in `app/src/main/assets/` as described below.
+4. Connect an Android phone, select it in the run-device menu, and press **Run**.
 5. Allow camera access. The app analyzes images locally on the phone and does not
    save or upload camera frames.
 
-The first camera start takes longer while the ONNX model is opened. The model
-session is released when the camera stops. Camera analysis is capped at 2.5
-frames per second, keeps only the newest pending frame, and uses two ONNX
-intra-op CPU threads. This limits queued work and avoids processing old frames.
+After the camera opens, the app prepares its ONNX session on the analysis
+thread. It maps the uncompressed model directly from the APK and releases
+the session when the camera pauses or stops. With automatic features off,
+the camera displays its preview while recognition runs only on request.
+Automatic analysis is capped at 2.5 frames per second, and a manual request
+can bypass that interval for its first attempt. CameraX keeps only the newest
+pending frame, and ONNX Runtime uses two threads for its operators.
 
 ## Features
 
-- Large center control starts the rear camera; tapping again describes the view.
+- **Describe view** starts the rear camera and describes the next analyzed frame.
+  Use the same button again for a new description or **Stop camera** to end the session.
+  Tapping the preview also requests a description. **Repeat last description**
+  reads the existing result without capturing a new frame.
+- Manual descriptions prioritize detections scoring at least 0.40. With only
+  weaker matches above the selected threshold, the app reports the best one
+  as a possibility and omits the distance.
+- With TalkBack, **Describe view** comes first in swipe navigation and the app
+  announces results through TalkBack. Otherwise the app speaks with the selected voice.
+- **Start auto describe** starts the camera if needed and announces a stable view,
+  then changes in object type, location or count. It waits for at least three matching
+  samples over 0.6 seconds and at least eight seconds between updates. **Stop auto describe**
+  leaves the camera running. Auto describe is off each time the app opens, does
+  not use step estimates, and stops when the camera is paused or stopped or the
+  app goes into the background.
 - English speech output with female and male voice choices where the installed
   Android text-to-speech engine identifies voices by gender.
-- Adjustable speech volume and recognition sensitivity.
-- Optional repeated, important-object announcements with a cooldown.
+- Adjustable speech volume and recognition confidence threshold.
+- Optional important-object announcements with a cooldown. They are off by
+  default and do not interrupt a requested description.
 - Automatic warnings require the same important object in three analyzed frames
   and at least 45% confidence; a higher sensitivity setting raises that bar.
-- Approximate step ranges for supported objects, derived from the detected box,
+- Optional step ranges for supported objects, off by default and derived from the detected box,
   camera focal length and typical object sizes. No distance is spoken when the
   camera information or detection is insufficient. The estimate is not a
   measurement and can be wrong.
 - Beige background, large charcoal buttons, pause/resume and stop controls.
-- Camera errors and repeated inference errors stop cleanly and can be retried;
-  camera permission denial includes a shortcut to Android app settings.
+- Camera errors and repeated inference errors stop cleanly and can be retried.
+  Camera permission denial includes a shortcut to Android app settings.
 - Voice instructions wait for text-to-speech initialization instead of being
   dropped, and speech is routed as accessibility output.
 
 Android text-to-speech engines label voices differently. If the phone does not
-identify separate male and female English voices, both buttons may select the
-same installed English voice; the status line explains this.
+identify separate male and female offline English voices, both buttons may
+select the same installed English voice and the app explains this. Scene
+descriptions are still available as text without an installed English voice.
 
 ## Prepare the object model
 
-The project includes the matching `classes.json`; the ONNX model is omitted. To export it into app assets from the project root:
+If `app/src/main/assets/visionguide.onnx` is missing, use the matching `classes.json` and run the exporter from the Android project root.
 
 ```bash
 python3 -m venv .venv
@@ -62,7 +81,6 @@ distributing this prototype.
 ## Build notes
 
 The project uses Android Gradle Plugin 8.13.2, Kotlin 2.2.20, CameraX 1.6.2,
-Compose BOM 2026.09.00 and ONNX Runtime Android 1.31.1. Minimum Android version
-is API 26. An Android platform SDK is not configured in this workspace, so an
-APK has not been built or launched on an emulator or phone. Open the project in
-Android Studio to install the SDK and build it there.
+Compose BOM 2026.06.01 and ONNX Runtime Android 1.31.1. Minimum Android version
+is API 26. Build a debug APK with `./gradlew assembleDebug` after installing the
+Android SDK and preparing the model.

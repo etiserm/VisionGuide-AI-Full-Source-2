@@ -1,5 +1,9 @@
 # VisionGuide AI
 
+[Build 6 setup and verification (Russian)](docs/BUILD_6_RU.md)
+
+The local Build 6 source archive includes mobile model assets, Python YOLO weights and sample photos. Instructions about omitted assets refer to GitHub checkouts.
+
 **An experimental, on-device computer-vision assistant that describes nearby objects with speech.** VisionGuide is a portfolio project exploring accessible interaction across iOS, Android, and a macOS/Python prototype.
 
 > **Safety:** This is an experimental prototype, not a mobility aid or safety system. It can miss objects, misclassify them, or speak too late. Do not use it to navigate, cross streets, or avoid hazards. Continue using established mobility tools and skills.
@@ -24,7 +28,7 @@ The mobile apps are designed for on-device inference. The repository contains so
 2. Select the VisionGuide target, set a signing team, connect an iPhone, and run.
 3. Grant camera access when prompted.
 
-See the [iOS guide](iOS/VisionGuide-AI-iOS/ios/README.md) for controls, voice setup, model export, and implementation notes. The compiled Core ML model is not included. Follow the iOS guide to generate it after reviewing the model terms; the Xcode project builds without it, but inference needs the model at runtime.
+See the [iOS guide](iOS/VisionGuide-AI-iOS/ios/README.md) for controls, voice setup and model export. The GitHub repository omits the compiled Core ML model. Xcode adds it automatically if it is in the Models folder. Follow the guide to generate it before testing recognition if the file is absent.
 
 ### Android
 

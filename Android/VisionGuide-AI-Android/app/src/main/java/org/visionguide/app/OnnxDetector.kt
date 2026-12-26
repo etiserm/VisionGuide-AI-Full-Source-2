@@ -1,16 +1,19 @@
 package org.visionguide.app
 
 import android.content.Context
-import android.graphics.RectF
-import android.media.Image
+import android.graphics.Rect
+import androidx.camera.core.ImageProxy
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import org.json.JSONArray
-import java.io.File
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.max
 import kotlin.math.min
 
@@ -20,47 +23,77 @@ class OnnxDetector(context: Context) : AutoCloseable {
     private val sessionOptions = OrtSession.SessionOptions().apply {
         setIntraOpNumThreads(2)
         setInterOpNumThreads(1)
+        // The worker is idle between frames; avoid busy-waiting on battery.
+        addConfigEntry("session.intra_op.allow_spinning", "0")
         setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
     }
     private val session: OrtSession
-    private val inputName: String
+    private val inputTensor: OnnxTensor
+    private val inputs: Map<String, OnnxTensor>
     private val outputName: String
     private val labels: List<String>
-    private val inputValues = FloatArray(3 * inputSize * inputSize)
+    private val channelSize = inputSize * inputSize
+    private val inputValues = FloatArray(3 * channelSize)
     private val inputBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(inputValues.size * Float.SIZE_BYTES)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
+    private val normalizedRgb = FloatArray(256) { it / 255f }
+    private val sourceXForOutput = IntArray(inputSize)
+    private val sourceYForOutput = IntArray(inputSize)
+    private var mappedWidth = 0
+    private var mappedHeight = 0
+    private var contentColumns = IntRange.EMPTY
+    private var contentRows = IntRange.EMPTY
 
     init {
-        labels = context.assets.open("classes.json").bufferedReader().use { reader ->
-            val json = JSONArray(reader.readText())
-            List(json.length()) { index -> json.getString(index) }
-        }
-        val modelFile = File(context.cacheDir, "visionguide.onnx")
-        val expectedLength = context.assets.openFd("visionguide.onnx").use { it.length }
-        if (!modelFile.exists() || modelFile.length() != expectedLength) {
-            context.assets.open("visionguide.onnx").use { source ->
-                modelFile.outputStream().buffered().use { destination ->
-                    source.copyTo(destination, bufferSize = 1024 * 1024)
+        val loadedSession = try {
+            labels = context.assets.open("classes.json").bufferedReader().use { reader ->
+                val json = JSONArray(reader.readText())
+                List(json.length()) { index -> json.getString(index) }
+            }
+            // This asset is stored uncompressed in the APK so it can be mapped directly.
+            val model = context.assets.openFd("visionguide.onnx").use { asset ->
+                asset.createInputStream().use { stream ->
+                    stream.channel.map(FileChannel.MapMode.READ_ONLY, asset.startOffset, asset.length)
                 }
             }
-        }
-        val loadedSession = try {
-            env.createSession(modelFile.absolutePath, sessionOptions)
+            env.createSession(model, sessionOptions)
         } catch (error: Throwable) {
             sessionOptions.close()
             throw error
         }
         try {
-            val loadedInputName = loadedSession.inputNames.firstOrNull()
-                ?: throw IllegalStateException("The object model has no input tensor.")
-            val loadedOutputName = loadedSession.outputNames.firstOrNull()
-                ?: throw IllegalStateException("The object model has no output tensor.")
+            val input = loadedSession.inputInfo.values.singleOrNull()
+            val output = loadedSession.outputInfo.values.singleOrNull()
+            val inputInfo = input?.info as? TensorInfo
+            val outputInfo = output?.info as? TensorInfo
+            val shape = longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
+            require(input != null && inputInfo?.type == OnnxJavaType.FLOAT && inputInfo.shape.contentEquals(shape)) {
+                "Expected a 640 by 640 RGB model."
+            }
+            require(output != null && outputInfo?.type == OnnxJavaType.FLOAT &&
+                outputInfo.shape.let { it.size == 3 && it[0] == 1L && it[2] == 6L }) {
+                "Expected a detection model with built-in NMS."
+            }
+            require(labels.isNotEmpty() && labels.none { it.isBlank() }) { "Object labels are missing." }
+            // Ultralytics stores the class map as a Python dictionary in ONNX metadata.
+            // Android's JSONObject handles single quotes but needs string keys.
+            loadedSession.metadata.customMetadata["names"]?.let { names ->
+                val quoted = Regex("""([{,]\s*)(\d+)(\s*:)""").replace(names) {
+                    "${it.groupValues[1]}\"${it.groupValues[2]}\"${it.groupValues[3]}"
+                }
+                val mapping = JSONObject(quoted)
+                require(mapping.length() == labels.size && labels.indices.all { mapping.optString(it.toString()) == labels[it] }) {
+                    "Object labels do not match the model."
+                }
+            }
+            val tensor = OnnxTensor.createTensor(env, inputBuffer, shape)
             session = loadedSession
-            inputName = loadedInputName
-            outputName = loadedOutputName
+            inputTensor = tensor
+            inputs = mapOf(input.name to tensor)
+            outputName = output.name
         } catch (error: Throwable) {
             runCatching { loadedSession.close() }
             sessionOptions.close()
@@ -69,7 +102,7 @@ class OnnxDetector(context: Context) : AutoCloseable {
     }
 
     fun detect(
-        image: Image,
+        image: ImageProxy,
         rotationDegrees: Int,
         verticalFieldOfViewDegrees: Float?,
         sensitivity: Float
@@ -78,7 +111,7 @@ class OnnxDetector(context: Context) : AutoCloseable {
         val crop = image.cropRect
         val sourceWidth = crop.width()
         val sourceHeight = crop.height()
-        if (sourceWidth <= 0 || sourceHeight <= 0) return emptyList()
+        require(sourceWidth > 0 && sourceHeight > 0 && rotation % 90 == 0) { "Invalid camera frame." }
         val orientedWidth = if (rotation == 90 || rotation == 270) sourceHeight else sourceWidth
         val orientedHeight = if (rotation == 90 || rotation == 270) sourceWidth else sourceHeight
         val scale = min(inputSize.toFloat() / orientedWidth, inputSize.toFloat() / orientedHeight)
@@ -92,56 +125,50 @@ class OnnxDetector(context: Context) : AutoCloseable {
         inputBuffer.put(inputValues)
         inputBuffer.flip()
 
-        val shape = longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
-        val inputTensor = OnnxTensor.createTensor(env, inputBuffer, shape)
-        try {
-            session.run(mapOf(inputName to inputTensor)).use { result ->
-                val output = result.get(outputName).get() as OnnxTensor
-                val values = output.floatBuffer
-                val firstValue = values.position()
-                val numberOfRows = values.remaining() / 6
-                val detections = ArrayList<Detection>(min(numberOfRows, 24))
-                for (index in 0 until numberOfRows) {
-                    val offset = firstValue + index * 6
-                    val x1 = values.get(offset)
-                    val y1 = values.get(offset + 1)
-                    val x2 = values.get(offset + 2)
-                    val y2 = values.get(offset + 3)
-                    val confidence = values.get(offset + 4)
-                    val classValue = values.get(offset + 5)
-                    if (!confidence.isFinite() || confidence !in 0f..1f || !classValue.isFinite()) continue
-                    val classIndex = classValue.toInt()
-                    if (classValue != classIndex.toFloat() || confidence < sensitivity || classIndex !in labels.indices) continue
-                    if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) continue
+        return session.run(inputs).use { result ->
+            val output = result.get(outputName).get() as OnnxTensor
+            val values = output.floatBuffer
+            val firstValue = values.position()
+            val numberOfRows = values.remaining() / 6
+            val detections = ArrayList<Detection>(min(numberOfRows, 24))
+            for (index in 0 until numberOfRows) {
+                val offset = firstValue + index * 6
+                val x1 = values.get(offset)
+                val y1 = values.get(offset + 1)
+                val x2 = values.get(offset + 2)
+                val y2 = values.get(offset + 3)
+                val confidence = values.get(offset + 4)
+                val classValue = values.get(offset + 5)
+                if (!confidence.isFinite() || confidence !in 0f..1f || !classValue.isFinite()) continue
+                val classIndex = classValue.toInt()
+                if (classValue != classIndex.toFloat() || confidence < sensitivity || classIndex !in labels.indices) continue
+                if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) continue
 
-                    val left = ((x1 - padX) / scale / orientedWidth).coerceIn(0f, 1f)
-                    val top = ((y1 - padY) / scale / orientedHeight).coerceIn(0f, 1f)
-                    val right = ((x2 - padX) / scale / orientedWidth).coerceIn(0f, 1f)
-                    val bottom = ((y2 - padY) / scale / orientedHeight).coerceIn(0f, 1f)
-                    if (right <= left || bottom <= top) continue
+                val left = ((x1 - padX) / scale / orientedWidth).coerceIn(0f, 1f)
+                val top = ((y1 - padY) / scale / orientedHeight).coerceIn(0f, 1f)
+                val right = ((x2 - padX) / scale / orientedWidth).coerceIn(0f, 1f)
+                val bottom = ((y2 - padY) / scale / orientedHeight).coerceIn(0f, 1f)
+                if (right <= left || bottom <= top) continue
 
-                    val label = labels[classIndex]
-                    val box = RectF(left, top, right, bottom)
-                    val steps = DistanceEstimator.estimateSteps(
-                        label = label,
-                        box = box,
-                        frameHeightPixels = orientedHeight,
-                        verticalFieldOfViewDegrees = verticalFieldOfViewDegrees,
-                        confidence = confidence
-                    )
-                    detections += Detection(label, confidence, box, steps)
-                }
-                return detections.sortedWith(compareBy<Detection> { it.priority }
-                    .thenByDescending { it.confidence })
+                val label = labels[classIndex]
+                val box = NormalizedBox(left, top, right, bottom)
+                val steps = DistanceEstimator.estimateSteps(
+                    label = label,
+                    box = box,
+                    frameHeightPixels = orientedHeight,
+                    verticalFieldOfViewDegrees = verticalFieldOfViewDegrees,
+                    confidence = confidence
+                )
+                detections += Detection(label, confidence, box, steps)
             }
-        } finally {
-            inputTensor.close()
+            RecognitionFilter.resolve(detections).sortedWith(compareBy<Detection> { it.priority }
+                .thenByDescending { it.confidence })
         }
     }
 
     private fun preprocessYuv(
-        image: Image,
-        crop: android.graphics.Rect,
+        image: ImageProxy,
+        crop: Rect,
         rotation: Int,
         orientedWidth: Int,
         orientedHeight: Int,
@@ -149,52 +176,59 @@ class OnnxDetector(context: Context) : AutoCloseable {
         padX: Float,
         padY: Float
     ) {
-        val fill = 114f / 255f
-        inputValues.fill(fill)
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-        val yBuffer = yPlane.buffer.duplicate()
-        val uBuffer = uPlane.buffer.duplicate()
-        val vBuffer = vPlane.buffer.duplicate()
+        if (mappedWidth != orientedWidth || mappedHeight != orientedHeight) {
+            inputValues.fill(normalizedRgb[114])
+            for (index in 0 until inputSize) {
+                val x = (index - padX) / scale
+                val y = (index - padY) / scale
+                sourceXForOutput[index] = if (x >= 0f && x < orientedWidth) x.toInt() else -1
+                sourceYForOutput[index] = if (y >= 0f && y < orientedHeight) y.toInt() else -1
+            }
+            mappedWidth = orientedWidth
+            mappedHeight = orientedHeight
+            val firstColumn = sourceXForOutput.indexOfFirst { it >= 0 }
+            val firstRow = sourceYForOutput.indexOfFirst { it >= 0 }
+            contentColumns = if (firstColumn < 0) IntRange.EMPTY
+                else firstColumn..sourceXForOutput.indexOfLast { it >= 0 }
+            contentRows = if (firstRow < 0) IntRange.EMPTY
+                else firstRow..sourceYForOutput.indexOfLast { it >= 0 }
+        }
+        val planes = image.planes
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val yBuffer = yPlane.buffer
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        val yOffset = yBuffer.position()
+        val uOffset = uBuffer.position()
+        val vOffset = vBuffer.position()
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
         val uRowStride = uPlane.rowStride
         val uPixelStride = uPlane.pixelStride
         val vRowStride = vPlane.rowStride
         val vPixelStride = vPlane.pixelStride
-        val contentWidth = orientedWidth * scale
-        val contentHeight = orientedHeight * scale
-        val offsetX = (inputSize - contentWidth) / 2f
-        val offsetY = (inputSize - contentHeight) / 2f
-        val sourceXForOutput = IntArray(inputSize) { dx ->
-            val coordinate = (dx - offsetX) / scale
-            if (coordinate >= 0f && coordinate < orientedWidth) coordinate.toInt() else -1
-        }
-        val sourceYForOutput = IntArray(inputSize) { dy ->
-            val coordinate = (dy - offsetY) / scale
-            if (coordinate >= 0f && coordinate < orientedHeight) coordinate.toInt() else -1
-        }
+        val cropWidth = crop.width()
+        val cropHeight = crop.height()
 
-        for (dy in 0 until inputSize) {
+        for (dy in contentRows) {
             val oy = sourceYForOutput[dy]
-            if (oy < 0) continue
-            for (dx in 0 until inputSize) {
+            for (dx in contentColumns) {
                 val ox = sourceXForOutput[dx]
-                if (ox < 0) continue
                 val sourceX: Int
                 val sourceY: Int
                 when (rotation) {
                     90 -> {
                         sourceX = crop.left + oy
-                        sourceY = crop.top + crop.height() - 1 - ox
+                        sourceY = crop.top + cropHeight - 1 - ox
                     }
                     180 -> {
-                        sourceX = crop.left + crop.width() - 1 - ox
-                        sourceY = crop.top + crop.height() - 1 - oy
+                        sourceX = crop.left + cropWidth - 1 - ox
+                        sourceY = crop.top + cropHeight - 1 - oy
                     }
                     270 -> {
-                        sourceX = crop.left + crop.width() - 1 - oy
+                        sourceX = crop.left + cropWidth - 1 - oy
                         sourceY = crop.top + ox
                     }
                     else -> {
@@ -202,28 +236,32 @@ class OnnxDetector(context: Context) : AutoCloseable {
                         sourceY = crop.top + oy
                     }
                 }
-                val yy = yBuffer.get(sourceY * yRowStride + sourceX * yPixelStride).toInt() and 0xff
-                val uIndex = (sourceY / 2) * uRowStride + (sourceX / 2) * uPixelStride
-                val vIndex = (sourceY / 2) * vRowStride + (sourceX / 2) * vPixelStride
+                val yy = yBuffer.get(yOffset + sourceY * yRowStride + sourceX * yPixelStride).toInt() and 0xff
+                val uIndex = uOffset + (sourceY / 2) * uRowStride + (sourceX / 2) * uPixelStride
+                val vIndex = vOffset + (sourceY / 2) * vRowStride + (sourceX / 2) * vPixelStride
                 val y = max(0, yy - 16)
                 val u = (uBuffer.get(uIndex).toInt() and 0xff) - 128
                 val v = (vBuffer.get(vIndex).toInt() and 0xff) - 128
-                val red = ((298 * y + 409 * v + 128) shr 8).coerceIn(0, 255) / 255f
-                val green = ((298 * y - 100 * u - 208 * v + 128) shr 8).coerceIn(0, 255) / 255f
-                val blue = ((298 * y + 516 * u + 128) shr 8).coerceIn(0, 255) / 255f
+                val red = ((298 * y + 409 * v + 128) shr 8).coerceIn(0, 255)
+                val green = ((298 * y - 100 * u - 208 * v + 128) shr 8).coerceIn(0, 255)
+                val blue = ((298 * y + 516 * u + 128) shr 8).coerceIn(0, 255)
                 val pixel = dy * inputSize + dx
-                inputValues[pixel] = red
-                inputValues[inputSize * inputSize + pixel] = green
-                inputValues[2 * inputSize * inputSize + pixel] = blue
+                inputValues[pixel] = normalizedRgb[red]
+                inputValues[channelSize + pixel] = normalizedRgb[green]
+                inputValues[2 * channelSize + pixel] = normalizedRgb[blue]
             }
         }
     }
 
     override fun close() {
         try {
-            session.close()
+            inputTensor.close()
         } finally {
-            sessionOptions.close()
+            try {
+                session.close()
+            } finally {
+                sessionOptions.close()
+            }
         }
     }
 }

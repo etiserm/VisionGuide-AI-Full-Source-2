@@ -26,10 +26,18 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
     @Published private(set) var volume: Float
     @Published private(set) var preferredSpeaker: PreferredSpeaker
     @Published private(set) var audioStatus = "Voice is ready."
+    @Published private var installedVoices: [PreferredSpeaker: AVSpeechSynthesisVoice] = [:]
 
     private let synthesizer = AVSpeechSynthesizer()
     private let volumeKey = "speechVolume"
     private let speakerKey = "preferredSpeakerGender"
+    private var activeUtteranceID: ObjectIdentifier?
+    private var speechTimeout: Task<Void, Never>?
+    private var sessionActive = false
+    var isBusy: Bool { activeUtteranceID != nil || synthesizer.isSpeaking }
+    private var statusAfterSpeech: String?
+    private lazy var fallbackVoice = AVSpeechSynthesisVoice(language: "en-US")
+        ?? AVSpeechSynthesisVoice(language: "en-GB")
 
     override init() {
         let savedVolume = UserDefaults.standard.object(forKey: volumeKey) as? Double
@@ -39,17 +47,25 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
         super.init()
         synthesizer.delegate = self
         synthesizer.usesApplicationAudioSession = true
+        refreshVoices()
     }
 
-    private var availableEnglishVoices: [AVSpeechSynthesisVoice] {
-        AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix("en") }
+    func refreshVoices() {
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language == "en" || $0.language.hasPrefix("en-") }
+        var choices: [PreferredSpeaker: AVSpeechSynthesisVoice] = [:]
+        for speaker in [PreferredSpeaker.female, .male] {
+            choices[speaker] = bestVoice(for: speaker, from: voices)
+        }
+        if installedVoices.mapValues(\.identifier) != choices.mapValues(\.identifier) {
+            installedVoices = choices
+        }
     }
 
-    private func bestVoice(for speaker: PreferredSpeaker) -> AVSpeechSynthesisVoice? {
-        let matchingVoices = availableEnglishVoices
+    private func bestVoice(for speaker: PreferredSpeaker, from voices: [AVSpeechSynthesisVoice]) -> AVSpeechSynthesisVoice? {
+        voices
             .filter { $0.gender == speaker.systemGender }
-            .sorted {
+            .min {
                 let firstRank = qualityRank($0.quality)
                 let secondRank = qualityRank($1.quality)
                 if firstRank != secondRank { return firstRank < secondRank }
@@ -65,19 +81,12 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
 
                 return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
             }
-
-        if let exactUSVoice = matchingVoices.first(where: { $0.language == "en-US" }) {
-            return exactUSVoice
-        }
-        if let otherEnglishVoice = matchingVoices.first {
-            return otherEnglishVoice
-        }
-        return AVSpeechSynthesisVoice(language: "en-US")
-            ?? AVSpeechSynthesisVoice(language: "en-GB")
     }
 
     private var selectedVoice: AVSpeechSynthesisVoice? {
-        bestVoice(for: preferredSpeaker)
+        installedVoices[preferredSpeaker]
+            ?? installedVoices[preferredSpeaker == .female ? .male : .female]
+            ?? fallbackVoice
     }
 
     var voiceName: String {
@@ -91,51 +100,69 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
     }
 
     var voiceSetupHint: String? {
-        guard let voice = selectedVoice, voice.quality != .premium else { return nil }
-        return "For the most natural sound, download a Premium English voice in iPhone Settings → Accessibility → Read & Speak → Voices. Current voice quality: \(qualityName(voice.quality))."
+        guard installedVoices[.female]?.quality != .premium || installedVoices[.male]?.quality != .premium else {
+            return nil
+        }
+        return "Download Enhanced or Premium English voices in iPhone Settings → Accessibility → Read & Speak → Voices."
     }
 
     @discardableResult
-    func speak(_ text: String, interrupt: Bool = false) -> Bool {
+    func speak(_ text: String, interrupt: Bool = false, statusAfterSpeech: String? = nil) -> Bool {
         guard isEnabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if !isEnabled { audioStatus = "Voice is muted." }
             return false
         }
 
         if interrupt {
-            synthesizer.stopSpeaking(at: .immediate)
-        } else if synthesizer.isSpeaking {
+            if isBusy { stop() }
+        } else if isBusy {
             return false
         }
 
+        guard let voice = selectedVoice else {
+            audioStatus = "No English voice is available on this iPhone."
+            return false
+        }
         guard activateAudioSession() else { return false }
 
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = selectedVoice ?? AVSpeechSynthesisVoice(language: "en-US")
+        utterance.voice = voice
         utterance.volume = volume
-        utterance.rate = 0.49
+        utterance.rate = 0.48
         utterance.pitchMultiplier = 1.0
         utterance.preUtteranceDelay = 0.04
         utterance.postUtteranceDelay = 0.08
         audioStatus = "Starting voice…"
+        let id = ObjectIdentifier(utterance)
+        activeUtteranceID = id
+        self.statusAfterSpeech = statusAfterSpeech
         synthesizer.speak(utterance)
+        // Do not block later descriptions if the system drops a delegate callback.
+        speechTimeout?.cancel()
+        speechTimeout = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(12.0 + 0.15 * Double(text.count)))
+            } catch { return }
+            guard let self, self.activeUtteranceID == id else { return }
+            self.stop()
+            self.audioStatus = "Speech was interrupted. Try again."
+        }
         return true
     }
 
     func speakInstructions() {
         speak(
-            "Welcome to VisionGuide. Volume up is in the upper left corner. "
-                + "Volume down is in the upper right. Female voice is in the lower left. "
-                + "Male voice is in the lower right. Tap the center to start the camera. "
-                + "When the camera is on, tap the center again to hear a description.",
+            "Welcome to VisionGuide. Use Volume Up or Volume Down to adjust the voice. "
+                + "Choose Female or Male to hear a sample. Activate the camera button to hear the first description. "
+                + "Use the same button to describe again, or turn on automatic descriptions to hear changes. Use Stop Camera when you are done.",
             interrupt: true
         )
     }
 
-    func adjustVolume(by change: Float) {
+    func adjustVolume(by change: Float, announce: Bool = true) {
         volume = min(1.0, max(0.1, volume + change))
         UserDefaults.standard.set(Double(volume), forKey: volumeKey)
-        speak("Volume \(Int((volume * 100).rounded())) percent.", interrupt: true)
+        if announce { speak("Volume \(Int((volume * 100).rounded())) percent.", interrupt: true) }
     }
 
     func selectFemaleVoice() {
@@ -146,31 +173,35 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
         selectVoice(.male)
     }
 
-    func toggle() {
+    func toggle(announce: Bool = true) {
         isEnabled.toggle()
-        if isEnabled {
+        if isEnabled && announce {
             speak("Voice is on.", interrupt: true)
         } else {
-            synthesizer.stopSpeaking(at: .immediate)
-            deactivateAudioSessionWhenIdle()
-            audioStatus = "Voice is muted."
+            stop()
         }
     }
 
     func stop() {
+        speechTimeout?.cancel()
+        speechTimeout = nil
+        activeUtteranceID = nil
+        statusAfterSpeech = nil
         synthesizer.stopSpeaking(at: .immediate)
         deactivateAudioSessionWhenIdle()
         audioStatus = isEnabled ? "Voice is ready." : "Voice is muted."
     }
 
     private func selectVoice(_ speaker: PreferredSpeaker) {
-        preferredSpeaker = speaker
-        UserDefaults.standard.set(speaker.rawValue, forKey: speakerKey)
-
-        guard let voice = selectedVoice else {
-            audioStatus = "No English voice is available on this iPhone."
+        guard let voice = installedVoices[speaker] else {
+            let message = "No \(speaker.displayName.lowercased()) English voice is installed. Download one in iPhone Settings."
+            if !speak(message, interrupt: true, statusAfterSpeech: message) {
+                audioStatus = message
+            }
             return
         }
+        preferredSpeaker = speaker
+        UserDefaults.standard.set(speaker.rawValue, forKey: speakerKey)
 
         speak(
             "Hello. I'm \(voice.name). I'll describe what I can see, clearly and calmly.",
@@ -196,7 +227,7 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
             try audioSession.setCategory(
                 .playback,
                 mode: .spokenAudio,
-                options: [.duckOthers, .allowBluetoothA2DP]
+                options: [.duckOthers]
             )
         } catch {
             do {
@@ -209,6 +240,7 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
 
         do {
             try audioSession.setActive(true)
+            sessionActive = true
             return true
         } catch {
             audioStatus = "Audio could not start: \(error.localizedDescription)"
@@ -217,17 +249,30 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
     }
 
     private func deactivateAudioSessionWhenIdle() {
-        guard !synthesizer.isSpeaking else { return }
+        guard sessionActive, !synthesizer.isSpeaking else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(
                 false,
                 options: .notifyOthersOnDeactivation
             )
+            sessionActive = false
         } catch {
             // Deactivation can fail during an iOS audio interruption; the next
             // utterance activates the session again before speaking.
         }
-        audioStatus = isEnabled ? "Voice is ready." : "Voice is muted."
+    }
+
+    private func finishSpeech(_ utteranceID: ObjectIdentifier) {
+        guard activeUtteranceID == utteranceID else {
+            if activeUtteranceID == nil { deactivateAudioSessionWhenIdle() }
+            return
+        }
+        speechTimeout?.cancel()
+        speechTimeout = nil
+        activeUtteranceID = nil
+        deactivateAudioSessionWhenIdle()
+        audioStatus = statusAfterSpeech ?? (isEnabled ? "Voice is ready." : "Voice is muted.")
+        statusAfterSpeech = nil
     }
 
     nonisolated func speechSynthesizer(
@@ -235,8 +280,10 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
         didStart utterance: AVSpeechUtterance
     ) {
         let voiceName = utterance.voice?.name ?? "English voice"
+        let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.audioStatus = "Speaking with \(voiceName)."
+            guard let self, activeUtteranceID == utteranceID else { return }
+            audioStatus = "Speaking with \(voiceName)."
         }
     }
 
@@ -244,8 +291,9 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
         _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
+        let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.deactivateAudioSessionWhenIdle()
+            self?.finishSpeech(utteranceID)
         }
     }
 
@@ -253,8 +301,9 @@ final class SpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDel
         _ synthesizer: AVSpeechSynthesizer,
         didCancel utterance: AVSpeechUtterance
     ) {
+        let utteranceID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.deactivateAudioSessionWhenIdle()
+            self?.finishSpeech(utteranceID)
         }
     }
 }
